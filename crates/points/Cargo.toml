@@ -1,0 +1,31 @@
+[package]
+name = "glim-points"
+version.workspace = true
+edition.workspace = true
+# MIT (gtsam_points, glim), BSD (nanoflann, kdtree.rs), MPL (Eigen, symmetric_eigen.rs)
+license = "MIT AND BSD-2-Clause AND MPL-2.0"
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = ["libstdcxx"]
+# Pick the same points as C++ compiled with GCC. Needs a file that is not in the repository, because it is GPL
+libstdcxx = []
+
+[dependencies]
+nalgebra.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+glim-golden.workspace = true
+
+[[test]]
+name = "golden"
+required-features = ["recordings"]
+
+[[test]]
+name = "golden_frontend"
+required-features = ["recordings"]
+
+[[test]]
+name = "properties"
+required-features = ["recordings"]

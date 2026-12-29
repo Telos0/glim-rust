@@ -1,0 +1,10 @@
+[package]
+name = "glim-golden"
+description = "Test helper that reads the reference data dumped from the C++ GLIM stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nalgebra.workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "glim-mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = ["glim-points/libstdcxx"]
+
+[dependencies]
+glim-config = { path = "../config" }
+glim-graph = { path = "../graph" }
+glim-imu = { path = "../imu" }
+glim-lie = { path = "../lie" }
+glim-odometry = { path = "../odometry" }
+glim-points = { path = "../points" }
+glim-smoother = { path = "../smoother" }
+nalgebra.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+glim-bag = { path = "../bag" }
+glim-golden.workspace = true
+glim-preprocess = { path = "../preprocess" }
+
+[[test]]
+name = "global_mapping"
+required-features = ["recordings"]
+
+[[test]]
+name = "golden"
+required-features = ["recordings"]
+
+[[test]]
+name = "sub_mapping"
+required-features = ["recordings"]

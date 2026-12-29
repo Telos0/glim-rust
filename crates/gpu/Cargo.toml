@@ -1,0 +1,21 @@
+[package]
+name = "glim-gpu"
+version.workspace = true
+edition.workspace = true
+# MIT (gtsam_points)
+license.workspace = true
+
+[dependencies]
+# An alpha version whose API changes often. Do not enable `cuda-cpp`: its atomic additions do not
+# compile for GPUs older than sm_70.
+cubecl = { version = "=0.11.4", default-features = false, features = ["std", "cuda"] }
+# CubeCL 0.11.4 does not build with newer 231.0.x: they hide symbols that pliron-llvm 0.19 imports.
+llvm-sys = "=231.0.0"
+glim-graph = { path = "../graph" }
+glim-lie = { path = "../lie" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+glim-golden.workspace = true
+glim-points = { path = "../points" }
+glim-smoother = { path = "../smoother" }

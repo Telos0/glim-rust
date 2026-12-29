@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Everything but crates/gpu*, which take about 11 minutes to build and need an NVIDIA GPU to test.
+# Name them to get them: `cargo test -p glim-gpu -p glim-gpu-odometry`.
+default-members = ["crates/[!g]*", "crates/g[!p]*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+nalgebra = "0.35"
+rayon = "1.12"
+glim-golden = { path = "crates/golden" }
+
+# Tests compare large point clouds, so build them with optimizations.
+[profile.dev]
+opt-level = 2

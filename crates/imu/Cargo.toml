@@ -1,0 +1,13 @@
+[package]
+name = "glim-imu"
+version.workspace = true
+edition.workspace = true
+# MIT (glim), BSD (gtsam)
+license = "MIT AND BSD-3-Clause"
+
+[dependencies]
+nalgebra.workspace = true
+glim-lie = { path = "../lie" }
+
+[dev-dependencies]
+glim-golden.workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "glim-odometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = ["glim-points/libstdcxx"]
+
+[dependencies]
+glim-config = { path = "../config" }
+glim-graph = { path = "../graph" }
+glim-imu = { path = "../imu" }
+glim-lie = { path = "../lie" }
+glim-points = { path = "../points" }
+glim-preprocess = { path = "../preprocess" }
+glim-smoother = { path = "../smoother" }
+nalgebra.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+glim-bag = { path = "../bag" }
+glim-golden.workspace = true
+
+[[test]]
+name = "cpu_odometry"
+required-features = ["recordings"]
+
+[[test]]
+name = "golden"
+required-features = ["recordings"]
+
+[[test]]
+name = "golden_ct"
+required-features = ["recordings"]

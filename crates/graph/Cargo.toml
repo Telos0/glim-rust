@@ -1,0 +1,24 @@
+[package]
+name = "glim-graph"
+version.workspace = true
+edition.workspace = true
+# MIT (gtsam_points), BSD (GTSAM)
+license = "MIT AND BSD-3-Clause"
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = []
+
+[dependencies]
+glim-ccolamd = { path = "../ccolamd" }
+glim-lie = { path = "../lie" }
+nalgebra.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+glim-golden.workspace = true
+glim-points = { path = "../points" }
+
+[[test]]
+name = "golden_registration"
+required-features = ["recordings"]

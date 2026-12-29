@@ -1,0 +1,11 @@
+/target
+/data
+
+# Reference data computed from KITTI and from the os1_128 bag. Too large, and KITTI is CC BY-NC-SA: golden/generate.sh makes it.
+/golden/data/*
+!/golden/data/config
+!/golden/data/lie
+!/golden/data/imu
+!/golden/data/smoother
+!/golden/data/graph
+/golden/data/graph/registration

@@ -1,0 +1,28 @@
+[package]
+name = "glim-gpu-odometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = ["glim-points/libstdcxx"]
+
+[dependencies]
+glim-config = { path = "../config" }
+glim-gpu = { path = "../gpu" }
+glim-graph = { path = "../graph" }
+glim-lie = { path = "../lie" }
+glim-odometry = { path = "../odometry" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+glim-bag = { path = "../bag" }
+glim-golden.workspace = true
+glim-imu = { path = "../imu" }
+glim-points = { path = "../points" }
+glim-preprocess = { path = "../preprocess" }
+
+[[test]]
+name = "whole_bag"
+required-features = ["recordings"]

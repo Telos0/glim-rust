@@ -1,0 +1,22 @@
+[package]
+name = "glim-bag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = []
+
+[dependencies]
+glim-preprocess = { path = "../preprocess" }
+mcap = "0.26.0"
+# "bundled" compiles SQLite from source, so neither the PC nor the robot needs it installed.
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+glim-golden.workspace = true
+
+[[test]]
+name = "bag"
+required-features = ["recordings"]

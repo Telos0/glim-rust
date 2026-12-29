@@ -1,0 +1,32 @@
+[package]
+name = "glim-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Tests that need the part of golden/data that is not in the repository, see golden/README.md
+recordings = ["glim-mapping/recordings"]
+# The modules of GLIM's GPU preset. They need an NVIDIA GPU and take about 10 minutes to build.
+gpu = ["dep:glim-gpu", "dep:glim-gpu-mapping", "dep:glim-gpu-odometry"]
+
+[dependencies]
+glim-config = { path = "../config" }
+glim-gpu = { path = "../gpu", optional = true }
+glim-gpu-mapping = { path = "../gpu_mapping", optional = true }
+glim-gpu-odometry = { path = "../gpu_odometry", optional = true }
+glim-imu = { path = "../imu" }
+glim-lie = { path = "../lie" }
+glim-mapping = { path = "../mapping" }
+glim-odometry = { path = "../odometry" }
+glim-preprocess = { path = "../preprocess" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+glim-bag = { path = "../bag" }
+glim-golden.workspace = true
+rayon.workspace = true
+
+[[test]]
+name = "golden"
+required-features = ["recordings"]

@@ -1,0 +1,8 @@
+[package]
+name = "glim-ccolamd"
+version.workspace = true
+edition.workspace = true
+license = "BSD-3-Clause"
+
+[dev-dependencies]
+glim-golden.workspace = true

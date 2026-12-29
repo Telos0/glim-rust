@@ -1,0 +1,14 @@
+# Jetson AGX Orin, JetPack 6.x: Ubuntu 22.04, glibc 2.35, Cortex-A78AE.
+# Needs: apt install gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+runner = "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+rustflags = ["-C", "target-cpu=cortex-a78ae"]
+
+[alias]
+test-orin = "test --target aarch64-unknown-linux-gnu"
+
+# For crates/gpu: the CUDA version of the bindings, 12.2 as in JetPack 6. Without it the build looks
+# for nvcc.
+[env]
+CUDARC_CUDA_VERSION = "12020"

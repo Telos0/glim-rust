@@ -1,0 +1,15 @@
+[package]
+name = "glim-smoother"
+version.workspace = true
+edition.workspace = true
+# MIT (gtsam_points), BSD (GTSAM)
+license = "MIT AND BSD-3-Clause"
+
+[dependencies]
+glim-graph = { path = "../graph" }
+glim-imu = { path = "../imu" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+glim-golden.workspace = true
+glim-lie = { path = "../lie" }

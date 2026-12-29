@@ -1,0 +1,11 @@
+[package]
+name = "glim-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glim-lie = { path = "../lie" }
+nalgebra.workspace = true
+serde = "1"
+serde_json = "1"
