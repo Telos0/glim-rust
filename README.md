@@ -95,6 +95,12 @@ glim-rust/
 │   └── golden                                 for tests only
 ├── ros2/
 │   └── glim_rust_ros/                         ROS 2 package: a C++ node
+├── scripts/
+│   └── run_mapping.sh                         recording in, map out
+├── data/                                      yours, ignored by git
+│   ├── bags/                                  recordings
+│   ├── config/                                your configuration, the files of GLIM
+│   └── maps/                                  the maps
 └── golden/                                    reference data from the C++ GLIM, and the programs that make it
 ```
 
@@ -163,6 +169,18 @@ The target is JetPack 6 (Ubuntu 22.04). Build on the Jetson itself: the GPU crat
 ## Run
 
 ### Map from a bag
+
+With the bags in `data/bags` and your configuration in `data/config`, this makes a map of the newest bag:
+
+```bash
+scripts/run_mapping.sh                              # the newest bag in data/bags
+scripts/run_mapping.sh my_bag                       # data/bags/my_bag, or any path
+scripts/run_mapping.sh my_bag --duration 60 --view  # with options of glim-cli
+```
+
+The map goes to `data/maps/<name of the bag>`, with all points in `points.ply`. An existing map is not overwritten. `--config` and `--map` select other directories, and `data` may be a link to another disk. The script needs no ROS, does not have to play the bag at its original speed, and builds `glim-cli` itself, with the GPU if the configuration uses it.
+
+It runs these programs, which also work alone:
 
 ```bash
 target/release/glim-cli <bag> <config directory> <map directory>
