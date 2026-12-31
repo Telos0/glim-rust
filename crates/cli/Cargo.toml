@@ -7,13 +7,13 @@ license.workspace = true
 [features]
 gpu = ["glim-pipeline/gpu"]
 # Draws the map with Rerun. Takes about 6 minutes to build.
-viewer = ["dep:rerun", "dep:glim-lie", "dep:nalgebra"]
+viewer = ["dep:rerun"]
 
 [dependencies]
 glim-bag = { path = "../bag" }
 glim-config = { path = "../config" }
-glim-lie = { path = "../lie", optional = true }
+glim-lie = { path = "../lie" }
 glim-mapping = { path = "../mapping" }
 glim-pipeline = { path = "../pipeline" }
-nalgebra = { workspace = true, optional = true }
+nalgebra.workspace = true
 rerun = { version = "0.47", default-features = false, features = ["sdk"], optional = true }

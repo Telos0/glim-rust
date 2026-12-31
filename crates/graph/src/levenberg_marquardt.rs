@@ -219,6 +219,35 @@ impl LevenbergMarquardt<'_> {
     }
 }
 
+/// GTSAM's own `LevenbergMarquardtOptimizer`. It takes the same steps as [`LevenbergMarquardt`], but stops as
+/// soon as one of them decreases the cost by less than `tolerance`, absolute or relative.
+///
+/// GTSAM's defaults are 100 iterations and a tolerance of 1e-5.
+pub fn optimize_like_gtsam(
+    graph: &mut FactorGraph,
+    initial: Values,
+    max_iterations: usize,
+    tolerance: f64,
+) -> Values {
+    let cost = graph.clone();
+    let mut last_error = cost.error(&initial);
+    let mut optimizer = LevenbergMarquardt {
+        // One less, because of the `>` in the other optimizer.
+        max_iterations: max_iterations - 1,
+        relative_error_tolerance: tolerance,
+        absolute_error_tolerance: 0.0,
+        termination_criterion: Some(Box::new(move |values| {
+            let error = cost.error(values);
+            let decrease = last_error - error;
+            let converged = decrease <= tolerance || decrease / last_error <= tolerance;
+            last_error = error;
+            converged
+        })),
+        ..Default::default()
+    };
+    optimizer.optimize(graph, initial)
+}
+
 /// Adds the cost `½ λ δᵀ D δ`, as one factor `½ |sqrt(λ D) δ|²` per variable.
 /// GTSAM: `LevenbergMarquardtState::buildDampedSystem`.
 fn damp(linear: &GaussianFactorGraph, damping: &VectorValues, lambda: f64) -> GaussianFactorGraph {

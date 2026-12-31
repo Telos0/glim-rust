@@ -38,6 +38,7 @@ pub use gaussian_factor::{
 pub use gaussian_graph::GaussianFactorGraph;
 pub use levenberg_marquardt::{
     LevenbergMarquardt, LevenbergMarquardtStatus, StatusCallback, TerminationCriterion,
+    optimize_like_gtsam,
 };
 pub use noise::NoiseModel;
 pub use ordering::{VariableIndex, colamd, colamd_constrained};

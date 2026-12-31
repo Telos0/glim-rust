@@ -13,7 +13,8 @@ use glim_bag::{Message, read_bag};
 use glim_config::GlobalConfig;
 use glim_golden::{load_f64, load_matrices};
 use glim_mapping::{CompactCloud, SubMap};
-use glim_pipeline::{Execution, Pipeline};
+use glim_odometry::EstimationFrame;
+use glim_pipeline::{Decision, Execution, Guess, Pipeline};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -50,6 +51,11 @@ fn open_config(case: &str, loops: Loops) -> GlobalConfig {
                 new += "\"loop_candidate_eval_at_end\": false,";
             }
             text = text.replace(old, &new);
+            // The submaps have a tenth of the usual points, so there is less overlap.
+            let localization = r#"{ "localization": {
+                "min_localization_overlap": 0.2, "min_relocalization_overlap": 0.3
+            },"#;
+            text = text.replacen('{', localization, 1);
         }
         fs::write(changed.join(name), text).unwrap();
     }
@@ -66,6 +72,22 @@ fn run(
 ) -> (Vec<SubMap<CompactCloud>>, PathBuf) {
     let config = open_config(case, loops);
     let mut pipeline = Pipeline::open(&config, execution).unwrap();
+    play(&mut pipeline, seconds, |_, _, _| {});
+    let finished = pipeline.finish().unwrap();
+    println!("{case}, {execution:?}, {loops:?}: {:.1?}", finished.times);
+    let map = format!("{case}_{execution:?}_{}_{}", loops.per_round, loops.at_end);
+    let map = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(map);
+    finished.mapping.save(&map).unwrap();
+    (finished.mapping.submaps().to_vec(), map)
+}
+
+/// Inserts the first seconds of the bag. `before_scan` gets the number and the stamp of each scan before it is inserted.
+fn play(
+    pipeline: &mut Pipeline,
+    seconds: f64,
+    mut before_scan: impl FnMut(&mut Pipeline, usize, f64),
+) {
+    let mut num_scans = 0;
     let mut begin = None;
     read_bag(
         &root().join("data/ros2/os1_128_01_downsampled"),
@@ -82,19 +104,17 @@ fn run(
                     imu.linear_acceleration.into(),
                     imu.angular_velocity.into(),
                 ),
-                Message::Points(points) => pipeline.insert_points(&points),
+                Message::Points(points) => {
+                    before_scan(pipeline, num_scans, points.stamp.to_sec());
+                    num_scans += 1;
+                    pipeline.insert_points(&points)
+                }
             };
             assert_eq!(inserted, Ok(true));
             ControlFlow::Continue(())
         },
     )
     .unwrap();
-    let finished = pipeline.finish().unwrap();
-    println!("{case}, {execution:?}, {loops:?}: {:.1?}", finished.times);
-    let map = format!("{case}_{execution:?}_{}_{}", loops.per_round, loops.at_end);
-    let map = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(map);
-    finished.mapping.save(&map).unwrap();
-    (finished.mapping.submaps().to_vec(), map)
 }
 
 /// Prints the largest error (see it with `--nocapture`) and checks it.
@@ -256,6 +276,61 @@ fn short() {
     };
     let (submaps, _) = run("short", 20.0, Execution::ThreadPerStage, like_cpp);
     check_loops_at_end("short", 20.0, 1, &submaps);
+}
+
+/// The scans of a map again, in this map. A click brings the robot to where it was, and all results are the same with and
+/// without threads.
+#[test]
+fn localization() {
+    // Not like in `short`, which runs at the same time and would write to the same directories.
+    let loops = Loops {
+        at_end: true,
+        ..LIKE_CPP
+    };
+    let (submaps, map) = run("short", 20.0, Execution::ThreadPerStage, loops);
+    let frames: Vec<_> = submaps.iter().flat_map(|submap| &submap.frames).collect();
+    let localize = |execution| {
+        let config = open_config("short", loops);
+        let mut pipeline = Pipeline::open_localization(&config, &map, None, execution).unwrap();
+        let live = pipeline.live().unwrap().clone();
+        assert_eq!(live.take_map().unwrap().submaps.len(), submaps.len());
+        play(&mut pipeline, 20.0, |pipeline, num_scans, stamp| {
+            // The first one is too early for the odometry.
+            if num_scans == 1 || num_scans == 100 {
+                // The scan before is the latest one. 0.5 m beside the truth
+                let is_before = |frame: &&&EstimationFrame| frame.stamp < stamp;
+                let frame = frames.iter().rfind(is_before).unwrap_or(&frames[0]);
+                let mut t_map_imu = frame.t_world_imu;
+                t_map_imu.translation.x += 0.5;
+                let guess = Guess {
+                    t_map_lidar: t_map_imu.compose(&frame.t_lidar_imu.inverse()),
+                    floor_height: None,
+                };
+                pipeline.relocalize(guess).unwrap();
+            }
+        });
+        pipeline.finish().unwrap();
+        let mut reports: Vec<_> = std::iter::from_fn(|| live.take_report()).collect();
+        for report in &mut reports {
+            println!("  {report}");
+            report.duration = Default::default();
+        }
+        reports
+    };
+    let reports = localize(Execution::OneThread);
+    assert_eq!(localize(Execution::ThreadPerStage), reports);
+
+    let is_click = |decision: &Decision| matches!(decision, Decision::Click(_));
+    let last_click = reports.iter().rfind(|report| is_click(&report.decision));
+    assert_eq!(last_click.unwrap().decision, Decision::Click(Ok(())));
+    let after = reports
+        .iter()
+        .skip_while(|report| !report.decision.is_accepted());
+    let last = after.last().unwrap();
+    // The odometry is the same as that of the map, which has moved it only a little.
+    let t_map_odom = last.t_map_odom.unwrap().to_matrix();
+    let errors = std::iter::once((t_map_odom - nalgebra::Matrix4::identity()).amax());
+    check("T_map_odom", 0.05, errors);
 }
 
 /// Evaluating the loops that are left at the end has no counterpart in C++. It moves the submaps a little, in the

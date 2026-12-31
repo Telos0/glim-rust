@@ -207,6 +207,157 @@ static void check_empty(const char *config, const char *map_dir) {
   glim_destroy(glim);
 }
 
+static void pause_ms(long ms) {
+  const struct timespec pause = {ms / 1000, ms % 1000 * 1000000};
+  nanosleep(&pause, NULL);
+}
+
+/* Waits at most 60 s. */
+static GlimReport next_report(GlimHandle *glim) {
+  GlimReport report;
+  int32_t code = glim_poll_report(glim, &report);
+  for (int i = 0; i < 12000 && code == GLIM_NOTHING; i++) {
+    pause_ms(5);
+    code = glim_poll_report(glim, &report);
+  }
+  CHECK(code == GLIM_OK);
+  char text[256];
+  CHECK(glim_report_text(glim, text, sizeof(text)) == GLIM_OK);
+  CHECK(glim_report_text(glim, text, 5) == GLIM_ERROR_ARGUMENT);
+  printf("report: %s\n", text);
+  return report;
+}
+
+/* What becomes of the next click. The reports about submaps before it are skipped. */
+static GlimReport next_click(GlimHandle *glim) {
+  GlimReport report;
+  do {
+    report = next_report(glim);
+  } while (report.subject != GLIM_REPORT_CLICK);
+  return report;
+}
+
+/* In the map of `check_run`, which was made at the same place. With an error at the end if `fail` is set. */
+static void check_localization(const char *config, const char *map_dir, int fail) {
+  GlimHandle *glim = (GlimHandle *)1;
+  CHECK(glim_create_localization(config, "/does/not/exist", NULL, &glim) == GLIM_ERROR_CONFIG);
+  CHECK(glim == NULL);
+  CHECK(strstr(glim_last_error(), "/does/not/exist") != NULL);
+  glim = (GlimHandle *)1;
+  CHECK(glim_create_localization(config, NULL, NULL, &glim) == GLIM_ERROR_ARGUMENT);
+  CHECK(glim == NULL);
+  const GlimAutomaticStart too_often = {0.5, 5};
+  CHECK(glim_create_localization(config, map_dir, &too_often, &glim) == GLIM_ERROR_CONFIG);
+  CHECK(glim_create_localization(config, map_dir, NULL, &glim) == GLIM_OK);
+
+  /* The map comes once. */
+  GlimMap map;
+  CHECK(glim_poll_map(glim, &map) == GLIM_OK);
+  CHECK(map.num_submaps > 0 && map.num_points > 0);
+  float *xyz = malloc(3 * map.num_points * sizeof(float));
+  CHECK(glim_map_points(glim, xyz, 3 * map.num_points) == GLIM_OK);
+  check_points(xyz, map.num_points);
+  free(xyz);
+  CHECK(glim_poll_map(glim, &map) == GLIM_NOTHING);
+
+  GlimReport report;
+  GlimPose pose;
+  char text[256];
+  CHECK(glim_poll_report(glim, &report) == GLIM_NOTHING);
+  CHECK(glim_report_text(glim, text, sizeof(text)) == GLIM_NOTHING);
+  CHECK(glim_t_map_odom(glim, &pose) == GLIM_NOTHING);
+
+  /* These are not clicks. */
+  const GlimPose here = {{0.5, -0.3, 0.0}, {0.0, 0.0, 0.17, 0.98}};
+  const GlimPose nowhere = {{NAN, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}};
+  const GlimPose no_rotation = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
+  const double no_height = NAN;
+  CHECK(glim_relocalize(glim, NULL, NULL) == GLIM_ERROR_ARGUMENT);
+  CHECK(glim_relocalize(glim, &nowhere, NULL) == GLIM_ERROR_ARGUMENT);
+  CHECK(glim_relocalize(glim, &no_rotation, NULL) == GLIM_ERROR_ARGUMENT);
+  CHECK(glim_relocalize(glim, &here, &no_height) == GLIM_ERROR_ARGUMENT);
+
+  /* Before the first scan */
+  CHECK(glim_relocalize(glim, &here, NULL) == GLIM_OK);
+  report = next_report(glim);
+  CHECK(report.subject == GLIM_REPORT_CLICK && report.decision == GLIM_DECISION_NO_ODOMETRY);
+  CHECK(report.state == GLIM_STATE_NOT_LOCATED && report.target == -1);
+  CHECK(isnan(report.stamp) && isnan(report.overlap) && isnan(report.pull) && isnan(report.distance));
+  CHECK(!report.has_t_map_odom && report.t_map_odom.orientation[3] == 1.0);
+
+  GlimOdometry odometry;
+  int num_poses = 0;
+  for (int i = 0; i < 1000; i++) {
+    const double stamp = 200.0 + 0.01 * i;
+    CHECK(glim_insert_imu(glim, stamp, GRAVITY, ZERO) == GLIM_OK);
+    while (i % 10 == 0 && insert_scan(glim, stamp) == GLIM_DROPPED) {
+      pause_ms(5);
+    }
+    while (glim_poll_odometry(glim, &odometry) == GLIM_OK) {
+      num_poses++;
+    }
+  }
+  CHECK(num_poses > 50);
+
+  const GlimPose far = {{1000.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}};
+  CHECK(glim_relocalize(glim, &far, NULL) == GLIM_OK);
+  report = next_click(glim);
+  CHECK(report.decision == GLIM_DECISION_OUTSIDE_MAP && report.state == GLIM_STATE_NOT_LOCATED);
+  CHECK(glim_t_map_odom(glim, &pose) == GLIM_NOTHING);
+
+  /* The refused click has used up the frames, so there have to be new ones. */
+  for (int i = 1000; i < 1200; i++) {
+    const double stamp = 200.0 + 0.01 * i;
+    CHECK(glim_insert_imu(glim, stamp, GRAVITY, ZERO) == GLIM_OK);
+    while (i % 10 == 0 && insert_scan(glim, stamp) == GLIM_DROPPED) {
+      pause_ms(5);
+    }
+  }
+  const double floor = -ROOM[2];
+  CHECK(glim_relocalize(glim, &here, &floor) == GLIM_OK);
+  report = next_click(glim);
+  CHECK(report.decision == GLIM_DECISION_ACCEPTED && report.state == GLIM_STATE_TRACKING);
+  CHECK(report.target >= 0 && report.overlap > 0.8 && report.overlap <= 1.0 && report.pull < 1.0);
+  CHECK(report.stamp > 205.0 && report.duration > 0.0 && report.has_t_map_odom);
+  CHECK(glim_t_map_odom(glim, &pose) == GLIM_OK);
+  for (int axis = 0; axis < 3; axis++) {
+    CHECK(fabs(pose.position[axis]) < 0.1 && fabs(pose.orientation[axis]) < 0.02);
+    CHECK(pose.position[axis] == report.t_map_odom.position[axis]);
+  }
+
+  if (fail) {
+    const double broken[3] = {NAN, NAN, NAN};
+    int32_t code = GLIM_OK;
+    for (int i = 0; i < 100000 && code >= 0; i++) {
+      const double stamp = 212.0 + 0.01 * i;
+      code = glim_insert_imu(glim, stamp, broken, broken);
+      if (i % 10 == 0 && code >= 0) {
+        code = insert_scan(glim, stamp);
+      }
+    }
+    CHECK(code == GLIM_ERROR_STOPPED);
+    CHECK(glim_relocalize(glim, &here, NULL) == GLIM_ERROR_STOPPED);
+    do {
+      code = glim_poll_report(glim, &report);
+    } while (code == GLIM_OK);
+    CHECK(code == GLIM_ERROR_STOPPED);
+  } else {
+    /* There is nothing to save. */
+    CHECK(glim_save(glim, "/does/not/matter") == GLIM_ERROR_SAVE);
+    CHECK(glim_poll_report(glim, &report) == GLIM_NOTHING);
+    CHECK(glim_t_map_odom(glim, &pose) == GLIM_NOTHING);
+    CHECK(glim_relocalize(glim, &here, NULL) == GLIM_ERROR_STOPPED);
+  }
+  glim_destroy(glim);
+
+  /* A SLAM has no localization. */
+  CHECK(glim_create(config, &glim) == GLIM_OK);
+  CHECK(glim_relocalize(glim, &here, NULL) == GLIM_ERROR_ARGUMENT);
+  CHECK(glim_t_map_odom(glim, &pose) == GLIM_NOTHING);
+  CHECK(glim_poll_report(glim, &report) == GLIM_NOTHING);
+  glim_destroy(glim);
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 6);
   check_errors_of_create(argv[1], argv[2]);
@@ -214,5 +365,7 @@ int main(int argc, char **argv) {
   check_empty(argv[1], argv[3]);
   check_run(argv[1], argv[4], 0);
   check_run(argv[1], argv[5], 1);
+  check_localization(argv[1], argv[4], 0);
+  check_localization(argv[1], argv[4], 1);
   return 0;
 }

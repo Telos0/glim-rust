@@ -22,10 +22,20 @@ add `--base-paths src/glim-rust/ros2`.
 ```bash
 ros2 launch glim_rust_ros glim_rosnode.launch.py config_path:=<config directory> dump_path:=<map directory>
 ros2 launch glim_rust_ros glim_rosnode.launch.py config_path:=<config directory> rviz:=true
+ros2 launch glim_rust_ros glim_rosnode.launch.py config_path:=<config directory> map_path:=<map directory> rviz:=true    # finds the robot in a map
 ros2 run glim_rust_ros glim_rosnode --ros-args -p config_path:=<config directory> -p dump_path:=<map directory>
 ```
 The configuration files are those of GLIM. Topics, QoS and frames are in `config_ros.json`. Ctrl-C ends the node and saves
-the map, which can take a while. After an error it saves the map made so far and returns 1.
+the map, which can take a while. After an error it saves the map made so far and returns 1. A localization saves nothing.
+
+| parameter | default | |
+|---|---|---|
+| `config_path` | needed | directory with the `config.json` of GLIM |
+| `dump_path` | `/tmp/dump` | where the map is saved |
+| `map_path` | empty | a finished map. If it is given, the node finds the robot in it, and neither makes nor saves a map |
+| `auto_global_localization` | `false` | with `map_path`: search the whole map at the start, until the robot is found or somebody clicks. Only for maps with one flat floor |
+| `global_localization_retry_interval` | `10.0` | seconds from one attempt to the next |
+| `global_localization_max_attempts` | `5` | |
 
 | published | |
 |---|---|
@@ -34,6 +44,28 @@ the map, which can take a while. After an error it saves the map made so far and
 | `/glim_ros/points` | points of the latest scan without the motion of the sensor, in the IMU frame. Only if somebody listens |
 | `/glim_ros/map` | all points, at most every 10 seconds and only if somebody listens |
 | TF | map → odom → base (or IMU), and IMU → LiDAR |
+
+### Localization
+With `map_path`, `/glim_ros/pose` and map → odom only come after the robot was found, `/glim_ros/map` is the finished map, once, and there is more:
+
+| published | |
+|---|---|
+| `/glim_ros/loc_state` | `diagnostic_msgs/DiagnosticStatus`. `level` OK: tracking, WARN: dead reckoning, ERROR: lost, STALE: not located |
+| `/glim_ros/loc_score` | `std_msgs/Float32`, how well the last submap fits to the map, 0 to 1 |
+| `/glim_ros/reloc_result` | `std_msgs/Float32`, the answer to a click or an automatic attempt: the overlap, or -1 if it was refused |
+
+| read | |
+|---|---|
+| `/initialpose` | a click, "2D Pose Estimate" in RViz: the pose of the base frame (or LiDAR) in the map |
+| `/clicked_point` | "Publish Point" in RViz: a point on the floor. The next click then only searches this storey |
+| `/glim_ros/relocalize_point` | `geometry_msgs/Point`, a click without a direction |
+| `/glim_ros/load_map` | service `std_srvs/Trigger`. Says that the map is loaded, which happens at the start |
+
+The state is a `DiagnosticStatus`, because this standard message has a level for programs and a text for people. A program that only
+wants to know whether it may drive can check `level <= WARN`. If the node ends, `/glim_ros/pose` stops, and the last state stays with those who have it. So check the age of the
+pose, too.
+
+How to click, and what the states mean: [README](../README.md#localization-with-ros-2).
 
 ## Distributions
 Tested with Humble only. What differs between distributions is in `src/ros_compatibility.hpp`, and

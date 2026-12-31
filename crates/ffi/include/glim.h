@@ -58,9 +58,124 @@
 #define GLIM_ERROR_PANIC -6
 
 /*
- A running SLAM.
+ `GlimReport::subject`: a part of the way, some seconds long. It is compared with the map, to correct the drift.
+ */
+#define GLIM_REPORT_SUBMAP 0
+
+/*
+ `GlimReport::subject`: a call of `glim_relocalize`
+ */
+#define GLIM_REPORT_CLICK 1
+
+/*
+ `GlimReport::subject`: an attempt of the automatic start
+ */
+#define GLIM_REPORT_START 2
+
+/*
+ `GlimReport::decision`: there is a new pose in the map. All other decisions change nothing.
+ */
+#define GLIM_DECISION_ACCEPTED 0
+
+/*
+ Submap: nobody knows yet where to look for it.
+ */
+#define GLIM_DECISION_NOT_LOCATED 1
+
+/*
+ Nothing in the map fits, or for a click, nothing around it.
+ */
+#define GLIM_DECISION_NO_CANDIDATE 2
+
+/*
+ The best place does not fit well enough.
+ */
+#define GLIM_DECISION_LOW_OVERLAP 3
+
+/*
+ Submap: it fits, but too far from where the robot has to be.
+ */
+#define GLIM_DECISION_PULL_TOO_FAR 4
+
+/*
+ Submap: it is older than the last one.
+ */
+#define GLIM_DECISION_OLD 5
+
+/*
+ Click: the odometry has no pose yet. It may still initialize, or there is no data.
+ */
+#define GLIM_DECISION_NO_ODOMETRY 6
+
+/*
+ Click: there was another one before the search began. That one gets a report, too.
+ */
+#define GLIM_DECISION_REPLACED 7
+
+/*
+ Click or start: there are too few points, or no floor in them.
+ */
+#define GLIM_DECISION_NO_POINTS 8
+
+/*
+ Click: the mapping did not come near it, or not on the given floor.
+ */
+#define GLIM_DECISION_OUTSIDE_MAP 9
+
+/*
+ Start: not possible in this map, because its floor is not flat, for example.
+ */
+#define GLIM_DECISION_UNSUITABLE_MAP 10
+
+/*
+ Click: it fits almost equally well at different heights, so the height of the floor has to be given. Start: another
+ place fits almost as well.
+ */
+#define GLIM_DECISION_AMBIGUOUS 11
+
+/*
+ Start: the search took too long, or there was a click.
+ */
+#define GLIM_DECISION_STOPPED 12
+
+/*
+ `GlimReport::state`: there is no pose in the map yet.
+ */
+#define GLIM_STATE_NOT_LOCATED 0
+
+/*
+ The last submap was found in the map.
+ */
+#define GLIM_STATE_TRACKING 1
+
+/*
+ The last submap was not found. The pose comes from the odometry since then, which is good for a while.
+ */
+#define GLIM_STATE_DEAD_RECKONING 2
+
+/*
+ The same for a long way. The pose is probably wrong, or the robot is outside of the map. It needs a click.
+ */
+#define GLIM_STATE_LOST 3
+
+/*
+ A running SLAM, or a localization in a finished map.
  */
 typedef struct GlimHandle GlimHandle;
+
+/*
+ When to search the robot in the whole map. That is only possible if the map has a single, flat floor.
+ */
+typedef struct GlimAutomaticStart {
+  /*
+   From one attempt to the next, in seconds of the scans. At least 1
+   */
+  double interval;
+  /*
+   At least 1
+   */
+  uint32_t max_attempts;
+} GlimAutomaticStart;
 
 /*
  Describes one value of each point, for example `x`.
@@ -156,7 +271,8 @@ typedef struct GlimScan {
  */
 typedef struct GlimMap {
   /*
-   Corrects the drift of the odometry. The identity until there is a map.
+   Corrects the drift of the odometry. The identity until there is a map. Always the identity in a localization,
+   see `glim_t_map_odom`.
    */
   struct GlimPose t_map_odom;
   size_t num_submaps;
@@ -165,6 +281,58 @@ typedef struct GlimMap {
    */
   size_t num_points;
 } GlimMap;
+
+/*
+ What a localization has made of a submap, a click or an attempt of the automatic start.
+ */
+typedef struct GlimReport {
+  /*
+   The latest scan of the odometry, in seconds. NaN if there was none
+   */
+  double stamp;
+  /*
+   `GLIM_REPORT_...`
+   */
+  int32_t subject;
+  /*
+   `GLIM_DECISION_...`
+   */
+  int32_t decision;
+  /*
+   `GLIM_STATE_...`, after the decision
+   */
+  int32_t state;
+  /*
+   The submap of the map that it was compared with, -1 if there is none
+   */
+  int32_t target;
+  /*
+   The fraction of the points that fit to the map, 0 to 1. NaN if nothing was compared
+   */
+  double overlap;
+  /*
+   How far the pose has moved, from the prediction or from the click, in m. NaN if nothing was compared.
+   The height counts, too, which is often 0 in a click
+   */
+  double pull;
+  /*
+   Way and time since the last submap that was found, in m and s. NaN except in the states dead reckoning and lost
+   */
+  double distance;
+  double time;
+  /*
+   Whether `t_map_odom` is known
+   */
+  bool has_t_map_odom;
+  /*
+   The identity if it is not known
+   */
+  struct GlimPose t_map_odom;
+  /*
+   How long it took, in seconds
+   */
+  double duration;
+} GlimReport;
 
 #ifdef __cplusplus
 extern "C" {
@@ -176,6 +344,21 @@ extern "C" {
  */
 int32_t glim_create(const char *config_dir,
                     struct GlimHandle **handle);
+
+/*
+ Like `glim_create`, but finds and follows the robot in a finished map instead of making one. `map_dir` is the directory
+ of a map, from `glim_save` or from GLIM. The robot is found with `glim_relocalize`, or with the automatic start if
+ `automatic_start` is not null.
+
+ All other functions work as in a SLAM, with these differences:
+ - `glim_poll_odometry` has the poses in the odometry frame. The pose in the map is `glim_t_map_odom` times `t_odom_imu`.
+ - `glim_poll_map` gives the map once, to draw it.
+ - There is nothing to save, so `glim_save` returns `GLIM_ERROR_SAVE`.
+ */
+int32_t glim_create_localization(const char *config_dir,
+                                 const char *map_dir,
+                                 const struct GlimAutomaticStart *automatic_start,
+                                 struct GlimHandle **handle);
 
 /*
  Frees the handle, which may be null. Without `glim_save` before it the map is lost. Waits until the messages
@@ -257,6 +440,41 @@ int32_t glim_submap_poses(const struct GlimHandle *handle,
 int32_t glim_map_points(const struct GlimHandle *handle,
                         float *xyz,
                         size_t capacity);
+
+/*
+ Only for a localization. Searches the robot around a guess, such as a click of the user. The result comes later, as a
+ report. There is one for every click.
+
+ `t_map_lidar` is the pose of the LiDAR in the map. It may be off by 2 m and 45 degrees. Roll, pitch and the height do
+ not matter. `floor_height` is the height of the floor in the map there, in m. It is only needed if several storeys look
+ the same (`GLIM_DECISION_AMBIGUOUS`), and may be null.
+
+ `GLIM_ERROR_ARGUMENT` if a number is not finite, or the quaternion is zero.
+ */
+int32_t glim_relocalize(struct GlimHandle *handle,
+                        const struct GlimPose *t_map_lidar,
+                        const double *floor_height);
+
+/*
+ Only for a localization: its newest correction. `t_map_odom` times the newest `t_odom_imu` is where the robot is.
+ `GLIM_NOTHING` as long as it was not found, or after `glim_save`.
+ */
+int32_t glim_t_map_odom(const struct GlimHandle *handle,
+                        struct GlimPose *t_map_odom);
+
+/*
+ Only for a localization. Takes the oldest report that was not taken yet. `GLIM_NOTHING` if there is none, or after
+ `glim_save`. `GLIM_ERROR_STOPPED` if the processing has ended because of an error, also if no more data comes in.
+ */
+int32_t glim_poll_report(struct GlimHandle *handle,
+                         struct GlimReport *report);
+
+/*
+ Writes the last report of `glim_poll_report` in words to `buffer`, one line with a zero at the end. 256 bytes are enough.
+ */
+int32_t glim_report_text(const struct GlimHandle *handle,
+                         char *buffer,
+                         size_t buffer_size);
 
 /*
  Processes what was inserted so far, improves the map a last time and writes it to a directory. This can take

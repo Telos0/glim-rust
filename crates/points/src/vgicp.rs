@@ -178,13 +178,24 @@ pub fn overlap(
     source_points: &[Vector3<f64>],
     t_target_source: &IsometryMatrix3<f64>,
 ) -> f64 {
+    overlap_union(&[(target, *t_target_source)], source_points)
+}
+
+/// Fraction of the source points that fall into an occupied voxel of at least one target, given the
+/// pose `T_target_source` of each.
+pub fn overlap_union(
+    targets: &[(&GaussianVoxelMap, IsometryMatrix3<f64>)],
+    source_points: &[Vector3<f64>],
+) -> f64 {
     let num_inliers = sum_chunks(source_points.len(), |range| {
         source_points[range]
             .iter()
             .filter(|a| {
-                target
-                    .lookup(&target.voxel_coord(&transform(t_target_source, a)))
-                    .is_some()
+                targets.iter().any(|(target, t_target_source)| {
+                    target
+                        .lookup(&target.voxel_coord(&transform(t_target_source, a)))
+                        .is_some()
+                })
             })
             .count()
     });

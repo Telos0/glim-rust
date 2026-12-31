@@ -8,6 +8,7 @@ A port of [GLIM](https://github.com/koide3/glim) to Rust: 3D LiDAR-inertial SLAM
 
 - **Reads GLIM's configuration files** and takes the same topics.
 - **No CUDA toolkit, GTSAM, Boost or Eigen.** The core builds with `cargo`. ROS 2 is only needed for the ROS node.
+- **Localization.** Finds and follows the robot in a finished map, see [Localization in a map](#localization-in-a-map). GLIM itself does not have this.
 - **CPU and GPU presets.** The GPU version needs an NVIDIA GPU.
 - Checked step by step against the C++ version on recorded data, see [Tests](#tests).
 
@@ -15,7 +16,7 @@ This is an independent project and not affiliated with the authors of GLIM. Plea
 
 > **Status.** Early. Whole runs have been compared with the C++ version on five recordings from three kinds of LiDAR (Ouster OS0-128, OS1-128, Livox MID-360; up to 1.1 km) on an x86 PC with a GeForce MX150. The code has not run on a Jetson yet. The CPU part passes its tests for aarch64 in an emulator.
 
-**Contents:** [From GLIM to glim-rust](#from-glim-to-glim-rust) · [Structure](#structure) · [Build](#build) · [Run](#run) · [Topics](#topics) · [Configuration](#configuration) · [Tests](#tests) · [Differences from GLIM](#differences-from-glim) · [License](#license)
+**Contents:** [From GLIM to glim-rust](#from-glim-to-glim-rust) · [Structure](#structure) · [Build](#build) · [Run](#run) · [Localization](#localization-in-a-map) · [Topics](#topics) · [Configuration](#configuration) · [Tests](#tests) · [Differences from GLIM](#differences-from-glim) · [License](#license)
 
 ## From GLIM to glim-rust
 
@@ -64,6 +65,8 @@ flowchart LR
 | glim_ros2 `glim_rosbag` | Map from a bag, without ROS | `glim-cli`, `glim-bag` |
 | glim_ros2 `glim_rosnode` | ROS 2 node | `glim-ffi`, `ros2/glim_rust_ros` |
 
+**New here:** `glim-localization`, the [localization in a finished map](#localization-in-a-map). It uses the submaps, the scan matching and the odometry of the port.
+
 **Replaced**
 
 | C++ | Here |
@@ -89,6 +92,7 @@ glim-rust/
 │   ├── points, gpu                            scan matching on the CPU and the GPU
 │   ├── preprocess, odometry, gpu_odometry     front end
 │   ├── mapping, gpu_mapping                   back end
+│   ├── localization                           finds and follows the robot in a finished map
 │   ├── config, pipeline                       everything together
 │   ├── ffi                                    C interface for the ROS node
 │   ├── cli, bag                               without ROS
@@ -114,6 +118,8 @@ flowchart LR
     SM -- "submaps" --> GM["global mapping<br/><i>thread 3</i>"]
     GM --> M["map"]
 ```
+
+With a finished map, the localization takes the place of the global mapping, see [Localization](#localization-in-a-map).
 
 The three modules are selected by the `so_name` in the configuration files, as in GLIM. Here the name selects a Rust type instead of a shared library.
 
@@ -208,7 +214,59 @@ Drag the time line at the bottom to see how the map was made. The timeline `sens
 
 ![Map and trajectory in Rerun](docs/assets/rerun.png)
 
-### Live
+### Localization in a map
+
+```bash
+target/release/glim-cli localize <bag> <config directory> <map directory> trajectory.txt --guess 15,1.0,-2.0,90
+```
+
+finds the robot in a finished map, of glim-rust or of the C++ GLIM, and follows it. Make the map with the same sensor and the same configuration. The guess says that 15 s after the first scan the LiDAR is near x = 1 m, y = -2 m and looks to 90° (counterclockwise from x). It may be off by about 2 m and 45°. The height is not needed, also not on stairs: the program tries all heights that the LiDAR had within 20 m of the guess when the map was made. Now it has to be about as high above the floor as then, within 0.5 m. If the guess is refused because it fits at several heights, the storeys of the building look the same. Then add the height of the LiDAR, which is ignored, and that of the floor: `15,1.0,-2.0,90,3.5,2.9`. `--auto` searches the whole map instead, without a guess. It gives up if the floor of the map is not flat.
+
+**Check the position after an automatic start.** Most of the points that it compares are on the floor, so a place that only looks similar can be accepted.
+
+After that, each submap is matched with the map and corrects the drift of the odometry. A robot that stands still also gets corrections, see `keyframe_update_interval_time` [below](#options-that-glim-does-not-have). The program prints a line for each of them. The state at its end tells whether the position can be trusted:
+
+| State | |
+|---|---|
+| `not located` | There was no successful guess yet |
+| `tracking` | The last submap was found in the map |
+| `dead reckoning` | The last one was not. The position comes from the odometry since then, which is harmless for a while |
+| `lost` | At least two submaps in a row and at least 30 m (`localization/max_unmatched_distance`) without a correction. Give a new guess |
+
+![Localized in a finished map](docs/assets/localization.jpg)
+
+*White: the way of the localization, 32 s of the recording. The map is from the 75 s before.*
+
+How it works:
+
+1. **Guess.** It tries places up to 2 m and 45° around the guess, at every height that the sensor had there during the mapping. It aligns the last scans with several submaps of the map at once (VGICP), from the best places. The result only counts if at least 80 % of the points then lie in occupied voxels of the map. Otherwise nothing changes.
+2. **Following.** The odometry of GLIM gives the pose at every scan. Each time it has finished a submap, this is aligned with the map, and the difference corrects `map → odom`.
+3. **Automatic start.** It looks at the walls from above and searches the whole map with branch and bound ([Hess et al., 2016](https://doi.org/10.1109/ICRA.2016.7487258)). The best places are checked in 3D.
+
+How well it works is under [Tests](#localization), and what it can not do under [Limits](#limits-of-the-localization).
+
+The configuration files of GLIM work as they are. What can be changed is listed in [Options](#options-that-glim-does-not-have). In a program of your own, use `Pipeline::open_localization`, or `glim_create_localization` of the C interface.
+
+### Localization with ROS 2
+
+```bash
+ros2 launch glim_rust_ros glim_rosnode.launch.py \
+  config_path:=/path/to/config map_path:=/path/to/map rviz:=true
+```
+
+With `map_path` the node does not make a map, but finds the robot in this one:
+
+1. RViz shows the map. Choose **2D Pose Estimate** in the toolbar, press the mouse button where the robot is, drag in the direction in which it looks, and release. The robot may stand still.
+2. The answer comes after some seconds. From then on there is TF `map → odom`, and `~/pose`. If the click is refused, nothing changes, and you can click again.
+3. Watch `~/loc_state`. If it says `lost`, click again.
+
+If the log says that a click fits at several heights, because the storeys of the building look the same, first choose **Publish Point** and click on the floor where the robot is. RViz only sends something if a point of the map is under the pointer, so zoom in. The next click then only searches this storey.
+
+`auto_global_localization:=true` searches the whole map at the start, without a click. **Check the position after it**, see above.
+
+[Topics](#topics) lists what the node reads and publishes. Nothing is saved at the end. If the processing fails, for example because the GPU has no memory left, the node ends with an error message and does not return 0. It does not start again by itself.
+
+### Map with ROS 2
 
 ```bash
 ros2 launch glim_rust_ros glim_rosnode.launch.py \
@@ -267,9 +325,29 @@ The node is called `glim_ros` like the original, so `~` is `/glim_ros`.
 | `~/points` | `sensor_msgs/PointCloud2` | The latest scan without the motion of the sensor, in the IMU frame |
 | `~/map` | `sensor_msgs/PointCloud2` | All submaps, at most every 10 seconds |
 
+In a [localization](#localization-with-ros-2):
+
+| Topic | Type | |
+|---|---|---|
+| `~/odom`, `~/points` | | As above |
+| `~/pose`, TF `map → odom` | | Only after the robot was found. They jump a little with each correction |
+| `~/map` | `sensor_msgs/PointCloud2` | The map, once. Subscribe with the durability `transient_local`, or you miss it |
+| `~/loc_state` | `diagnostic_msgs/DiagnosticStatus` | Whether the pose can be trusted, after each submap and each click. Its `level`: `OK` tracking, `WARN` dead reckoning, `ERROR` lost, `STALE` not located. What they mean: [Localization in a map](#localization-in-a-map). `transient_local`, so the last one is always there |
+| `~/loc_score` | `std_msgs/Float32` | How well the last submap fits to the map, 0 to 1. Do not use it alone: it can be high at a wrong place, and if nothing in the map is near, there is no new one |
+| `~/reloc_result` | `std_msgs/Float32` | The answer to a click, or to an attempt of the automatic start: the overlap with the map, 0 to 1, or -1 if it was refused. The log says why |
+
+and it reads
+
+| Topic or service | Type | |
+|---|---|---|
+| `/initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | A click: where the base frame is, in the map frame. It may be off by about 2 m and 45°. Without `base_frame_id` it is the pose of the LiDAR. `z` is ignored, unless `covariance[14]` (the variance of `z`) is greater than 0. Then `z` is the height of the **floor** there |
+| `/clicked_point` | `geometry_msgs/PointStamped` | A point on the floor. Its height is used for the next click, once |
+| `~/relocalize_point` | `geometry_msgs/Point` | A click without a direction. That of the last `/initialpose` is used |
+| `~/load_map` | `std_srvs/Trigger` | Only says that the map is loaded. The node loads it at the start |
+
 The point clouds are only made if somebody subscribes. Not published are GLIM's other topics (`~/lidar_odom`, `~/aligned_points`, `~/imu_bias`, ...) and covariances.
 
-TF: `map → odom → base_frame` and `imu → lidar`. If your robot description already contains the transform between IMU and LiDAR, set `publish_imu2lidar: false`. A frame must not have two parents. Frame names come from the messages unless `config_ros.json` sets them. If `base_frame_id` is not the IMU, TF has to provide the transform between the two.
+TF: `map → odom → base_frame` and `imu → lidar` (`lidar → imu` if the LiDAR is the base frame). If your robot description already contains the transform between IMU and LiDAR, set `publish_imu2lidar: false`. A frame must not have two parents. Frame names come from the messages unless `config_ros.json` sets them. If `base_frame_id` is neither the IMU nor the LiDAR, TF has to provide the transform between it and the IMU, with the base as the parent, as in a robot description.
 
 ## Configuration
 
@@ -298,7 +376,7 @@ glim-rust follows a version of GLIM after the tag 1.2.2. **Some settings have th
 |---|---|---|---|
 | `imu_bias_noise` | How much the bias may change per scan | Per square root of a second | Multiply it by √(LiDAR rate in Hz) and write the result to `imu_bias_noise_acc` and `imu_bias_noise_gyro`. For example 1e-3 at 10 Hz: 1e-3 × √10 = 3.16e-3 |
 | `imu_bias_noise`, if missing | 1e-3 | 1e-4 for the accelerometer, 1e-5 for the gyroscope | Always write the values |
-| `initialization_mode`, if missing | `LOOSE` | `ROBUST` | Use `ROBUST` or `NAIVE`. `LOOSE` is not ported and gives an error |
+| `initialization_mode`, if missing | `LOOSE` | `ROBUST` | Write the one you want. Both are there |
 
 With the old number of `imu_bias_noise`, the odometry holds the bias 10 times tighter at 10 Hz. On a recording of 1.1 km, the trajectories with the old and with the converted number were about 2.5 m RMSE apart.
 
@@ -342,6 +420,41 @@ GLIM's result depends on the scheduling of its threads, so two runs of C++ diffe
 
 Memory grows by about 3 MB per submap with the GPU preset, which is roughly 8 GB for an hour at 10 Hz (extrapolated from two minutes).
 
+### Localization
+
+With the GPU, on a laptop with a GeForce MX150. The first guess was right in place and heading, without a height. Error of all scans after it, RMSE in cm:
+
+| | GPU preset of GLIM | Fixed voxel sizes, `DISPLACEMENT` with 2 m | Compared with |
+|---|---|---|---|
+| `quad_medium` in the map of `quad_easy` | 5.4 | 5.3 | ground truth |
+| `stairs` in its own map | 13.5, the map itself has 12.4 | 6.4, the map itself has 5.6 | ground truth |
+| OS1-128, the last 32 s in the map of the first 75 s | 1.1 | 1.3 | mapping of the whole recording |
+| MID-360, 1.1 km, in its own map | 10.0 | 4.7 | the same mapping |
+
+Only the first row is a real second visit. In the last two rows both sides have the same odometry, so they only show that the corrections do no harm.
+
+| | Result |
+|---|---|
+| Guess at the true place, every 5 s | `quad_medium` 111 of 111, `stairs` 115 of 115, MID-360 165 of 165 found. OS1-128: 58 of 66, the others were refused at the edge of the map |
+| Wrong guesses: 5, 10 and 20 m away, turned by 90° and 180° | 3 of 6468 were accepted at a wrong pose, 0.55 to 8.5 m off. The others were refused, or found the right one |
+| At the speed of the recording | no scan dropped, 36 to 51 ms from scan to pose (median), at most 162 ms |
+| Standing still for 67 s | stays within 2.7 cm |
+| Duration of a guess | up to 3.2 s. Longest on stairs, where many heights are tried |
+| GPU memory | at most 832 MiB |
+
+The same input gives the same trajectory, byte by byte, except in the live node.
+
+### Limits of the localization
+
+- **It does not notice gaps in the sensor data.** 1 s without scans does little harm. If the IMU is missing as well, or the scans for 10 s, the position can be lost, and **the state can still be `tracking` for up to 43 s**. Watch the time stamps of your sensors, and give a new guess after a gap.
+- It does not find the robot again by itself. After `lost` it needs a new guess.
+- A place that looks the same as another one can be accepted, above all after an automatic start.
+- In a long tunnel, scan matching does not see the position along it. The overlap does not show this.
+- If the program starts while the robot walks, the vertical of the odometry can be off by some degrees. Then a guess can be refused. Start it standing still.
+- At the edge of the map, right corrections can be refused, because each submap is only compared with one submap of the map. The odometry bridges this.
+- The automatic start needs a map with one flat floor. `global_max_floor_spread` sets how flat.
+- It has been tested on one staircase, and with two storeys that were put together from one recording, but not in a real building with several storeys.
+
 ## Differences from GLIM
 
 The aim is to give the same numbers as GLIM. These are the exceptions.
@@ -370,6 +483,40 @@ The aim is to give the same numbers as GLIM. These are the exceptions.
 | In `config_odometry_gpu.json` | Default | |
 |---|---|---|
 | `keyframe_protect_newest` | `false` | Only for `"keyframe_update_strategy": "DISPLACEMENT"`. If there are too many keyframes, GLIM never removes the two oldest ones as long as they are visible. `true` protects the two newest ones instead, as in the paper of this strategy (DSO). On a recording that stays within 34 m of the start, the trajectories differ by 1.7 mm RMSE |
+
+| In the file for `config_sub_mapping` | Default | |
+|---|---|---|
+| `keyframe_update_interval_time` | `5.0` in a localization, off in a mapping | A frame also becomes a keyframe if the last one is older than this, s. Without it, the submap of a robot that stands still is never complete, and there are no corrections. If the file has it, it counts for the mapping, too |
+
+A [localization](#localization-in-a-map) reads the section `localization` of the file for `config_global_mapping`. It can be missing. The defaults:
+
+| In `localization` | Default | |
+|---|---|---|
+| `submap_voxelmap_levels` | `3` | Sizes of the voxels of the map: `submap_voxel_resolution` of `global_mapping` (0.5 m), and each time twice as large |
+| `max_submap_distance` | `20.0` | Only submaps of the map whose origins are at most this far away are compared, m |
+| **Corrections** | | |
+| `min_localization_overlap` | `0.6` | Smallest overlap with the map, 0 to 1. Also for the places that are tried around a click |
+| `max_correction_dist` | `5.0` | A correction can not be larger than this, m |
+| `matching_dist_penalty` | `0.02` | A submap of the map that is 1 m farther away needs this much more overlap to be chosen |
+| **Click** | | |
+| `linear_search_window` | `4.0` | Side of the square around the click that is searched, m |
+| `angular_search_window` | `1.57` | The same for the direction, rad: 45° to each side |
+| `relocalization_rerank_margin` | `0.1` | Places whose overlap is this close to the best one are compared again with smaller voxels. The same for the heights that are aligned |
+| `relocalization_max_targets` | `6` | Number of submaps of the map that the scans are aligned with at once |
+| `relocalization_multi_start` | `3` | Number of places from which the alignment starts |
+| `min_relocalization_overlap` | `0.8` | Smallest overlap with the map |
+| **Tilt** | | |
+| `reloc_max_tilt_deg` | `2.0` | If an alignment tilts the robot by more than this, °, it is repeated with the vertical that the IMU knows. `0` switches this off |
+| `reloc_tilt_overlap_margin` | `0.02` | The second result is taken if it loses at most this much overlap |
+| **Automatic start** | | |
+| `global_search_min_score` | `0.6` | Smallest part of the points that has to hit a wall, seen from above |
+| `global_min_overlap` | `0.65` | Smallest overlap with the map |
+| `global_score_margin` | `0.08` | The best place has to have this much more overlap than any other |
+| `global_max_floor_spread` | `0.75` | Refuse a map if the heights of its floor differ by more than this, m |
+| **State** | | |
+| `max_unmatched_distance` | `30.0` | The state is `lost` after this way without a correction, m |
+
+The automatic start has some more, `global_...` in `crates/localization/src/params.rs`. `registration_error_factor_type` chooses the CPU (`VGICP`) or the GPU (`VGICP_GPU`), by default as in `global_mapping`.
 
 ### Known, and kept for now
 

@@ -3,7 +3,9 @@
 //! Each error vector `e` is given with its Jacobian `J`: `e(x ⊞ δ) ≈ e(x) + J δ`.
 
 use glim_lie::{Pose3, so3::hat};
-use nalgebra::{DMatrix, DVector, DVectorView, Matrix3, Matrix3x6, Vector3};
+use nalgebra::{
+    DMatrix, DVector, DVectorView, Matrix2x3, Matrix2x6, Matrix3, Matrix3x6, Vector2, Vector3,
+};
 
 use crate::factor_graph::Factor;
 use crate::gaussian_factor::{GaussianFactor, HessianFactor, JacobianFactor};
@@ -156,6 +158,74 @@ impl Factor for PoseTranslationPrior {
         let pose = values.pose3(self.key[0]);
         let mut j = Matrix3x6::zeros();
         j.fixed_columns_mut::<3>(3).copy_from(&pose.rotation);
+        let e = self.error_vector(pose);
+        JacobianFactor::new(&[(self.key[0], j.as_view())], e.as_view(), &self.noise).into()
+    }
+}
+
+/// Pulls a direction that is known in the frame of the pose towards a known direction in the world, and leaves
+/// the rotation around it and the position alone. GTSAM: `Pose3AttitudeFactor`.
+///
+/// With the direction of gravity, for example, this holds roll and pitch, but not yaw. With unit vectors `z`
+/// (world) and `b` (frame of the pose), and two unit vectors `B = [b1 b2]` orthogonal to `z` and to each other:
+///
+/// ```text
+/// e = Bᵀ R b        J = [-Bᵀ R hat(b)  0]
+/// ```
+///
+/// `|e|` is the sine of the angle between `z` and `R b`. It is also zero if they are opposite, so the initial
+/// value has to be within 90° of the solution.
+#[derive(Debug, Clone)]
+pub struct Attitude {
+    key: [Key; 1],
+    /// `Bᵀ`
+    tangent: Matrix2x3<f64>,
+    local: Vector3<f64>,
+    noise: NoiseModel,
+}
+
+impl Attitude {
+    /// `world` and `local` are the same direction in the world and in the frame of the pose, of any length. The
+    /// noise model has 2 dimensions.
+    pub fn new(key: Key, world: Vector3<f64>, local: Vector3<f64>, noise: NoiseModel) -> Self {
+        let z = world.normalize();
+        // The axis that is the farthest from the direction. GTSAM: `Unit3::basis`.
+        let distances = z.abs();
+        let axis = match distances.min() {
+            min if min == distances.x => Vector3::x(),
+            min if min == distances.y => Vector3::y(),
+            _ => Vector3::z(),
+        };
+        let b1 = z.cross(&axis).normalize();
+        let b2 = z.cross(&b1);
+        Self {
+            key: [key],
+            tangent: Matrix2x3::from_rows(&[b1.transpose(), b2.transpose()]),
+            local: local.normalize(),
+            noise,
+        }
+    }
+
+    fn error_vector(&self, pose: &Pose3) -> Vector2<f64> {
+        self.tangent * (pose.rotation * self.local).normalize()
+    }
+}
+
+impl Factor for Attitude {
+    fn keys(&self) -> &[Key] {
+        &self.key
+    }
+
+    fn error(&self, values: &Values) -> f64 {
+        let e = self.error_vector(values.pose3(self.key[0]));
+        self.noise.loss(e.as_view())
+    }
+
+    fn linearize(&mut self, values: &Values) -> GaussianFactor {
+        let pose = values.pose3(self.key[0]);
+        let mut j = Matrix2x6::zeros();
+        j.fixed_columns_mut::<3>(0)
+            .copy_from(&(self.tangent * pose.rotation * hat(&-self.local)));
         let e = self.error_vector(pose);
         JacobianFactor::new(&[(self.key[0], j.as_view())], e.as_view(), &self.noise).into()
     }

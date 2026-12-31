@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use glim_config::GlobalConfig;
 use glim_imu::ImuSample;
-use glim_lie::so3;
+use glim_lie::{Pose3, so3};
+use glim_localization::{Click, ClickRefusal, LocalizationParams, Report};
 use glim_mapping::{
     CloudMatching, CompactCloud, CpuCloudMatching, GlobalMappingParams, PassthroughSubMapping,
     PassthroughSubMappingParams, PoseGraphMapping, PoseGraphMappingParams, SubMap,
@@ -22,6 +23,8 @@ use glim_odometry::{
 };
 use glim_preprocess::PreprocessedFrame;
 use nalgebra::Vector3;
+
+use crate::live::LiveSubMap;
 
 /// GLIM: `OdometryEstimationBase`
 pub trait Odometry: Send {
@@ -49,6 +52,13 @@ pub trait SubMapping: Send {
 
     /// Adds a frame that the odometry will not change any more. Returns a submap if this completes one.
     fn insert_frame(&mut self, frame: &EstimationFrame) -> Option<SubMap>;
+
+    /// Makes a submap of the frames so far and keeps them. `None` if there are none. For a localization that can not wait
+    /// until the submap is complete.
+    fn submap_so_far(&mut self) -> Option<SubMap>;
+
+    /// Forgets the frames of the unfinished submap.
+    fn discard_unfinished(&mut self);
 
     /// Makes a submap of the frames that are left at the end of the sequence.
     fn finish(&mut self) -> Option<SubMap>;
@@ -82,6 +92,23 @@ pub trait GlobalMapping: Send {
     fn save(&self, directory: &Path) -> io::Result<()>;
 }
 
+/// The last step instead of the global mapping, if there is a map already. See [`glim_localization::Localization`], the only
+/// implementation. It is a trait because the points can be compared on the CPU or on a GPU.
+pub trait Localization: Send {
+    /// The map to draw
+    fn map(&self) -> Vec<LiveSubMap>;
+
+    fn insert_odometry(&mut self, stamp: f64, t_odom_imu: Pose3);
+
+    fn insert_submap(&mut self, submap: &SubMap) -> Report;
+
+    fn relocalize(&mut self, click: &Click, submap: &SubMap) -> Vec<Report>;
+
+    fn refuse(&self, reason: ClickRefusal) -> Report;
+
+    fn start(&mut self, submap: &SubMap, go_on: &mut dyn FnMut() -> bool) -> Option<Report>;
+}
+
 pub fn open_odometry(config: &GlobalConfig) -> Result<Box<dyn Odometry>, String> {
     const CPU: &str = "libodometry_estimation_cpu.so";
     const CT: &str = "libodometry_estimation_ct.so";
@@ -106,7 +133,12 @@ pub fn open_odometry(config: &GlobalConfig) -> Result<Box<dyn Odometry>, String>
 }
 
 /// Without a submapping there is nothing to do for the global mapping either.
-pub fn open_sub_mapping(config: &GlobalConfig) -> Result<Box<dyn SubMapping>, String> {
+///
+/// `max_keyframe_age` is used if the file does not have it (`keyframe_update_interval_time`), see [`SubMappingParams`].
+pub fn open_sub_mapping(
+    config: &GlobalConfig,
+    max_keyframe_age: Option<f64>,
+) -> Result<Box<dyn SubMapping>, String> {
     const PASSTHROUGH: &str = "libsub_mapping_passthrough.so";
     const DEFAULT: &str = "libsub_mapping.so";
     const FILE: &str = "config_sub_mapping";
@@ -116,7 +148,8 @@ pub fn open_sub_mapping(config: &GlobalConfig) -> Result<Box<dyn SubMapping>, St
     let name = so_name(config, FILE, "sub_mapping", DEFAULT)?;
     match name.as_str() {
         DEFAULT => {
-            let params = SubMappingParams::open(config)?;
+            let mut params = SubMappingParams::open(config)?;
+            params.max_keyframe_age = params.max_keyframe_age.or(max_keyframe_age);
             match factor_type(config, FILE, "sub_mapping")?.as_str() {
                 CPU_FACTOR => Ok(Box::new(glim_mapping::SubMapping::new(
                     params,
@@ -131,7 +164,8 @@ pub fn open_sub_mapping(config: &GlobalConfig) -> Result<Box<dyn SubMapping>, St
             }
         }
         PASSTHROUGH => {
-            let params = PassthroughSubMappingParams::from_config(&config.load(FILE)?);
+            let mut params = PassthroughSubMappingParams::from_config(&config.load(FILE)?);
+            params.max_keyframe_age = params.max_keyframe_age.or(max_keyframe_age);
             Ok(Box::new(PassthroughSubMapping::new(params)))
         }
         "" => Ok(Box::new(Disabled)),
@@ -178,6 +212,40 @@ pub fn open_global_mapping(config: &GlobalConfig) -> Result<Box<dyn GlobalMappin
             &name,
             &format!("{DEFAULT}, {POSE_GRAPH}"),
         )),
+    }
+}
+
+/// `map` is the directory of the map. The parameters are described at [`LocalizationParams::from_config`].
+pub fn open_localization(
+    config: &GlobalConfig,
+    map: &Path,
+) -> Result<Box<dyn Localization>, String> {
+    const FILE: &str = "config_global_mapping";
+    if !is_enabled(config, "enable_local_mapping")? {
+        return Err("the localization needs the submaps: enable_local_mapping is false".into());
+    }
+    let params = LocalizationParams::from_config(&config.load(FILE)?)?;
+    // The mapping can use the CPU and the localization the GPU.
+    let own_type = config
+        .load(FILE)?
+        .get("localization", "registration_error_factor_type");
+    let factor_type = match own_type {
+        Some(name) => name,
+        None => factor_type(config, FILE, "global_mapping")?,
+    };
+    let error = |e: io::Error| format!("the map can not be read: {e}");
+    match factor_type.as_str() {
+        CPU_FACTOR => {
+            let localization = glim_localization::Localization::open(CpuCloudMatching, params, map);
+            Ok(Box::new(localization.map_err(error)?))
+        }
+        #[cfg(feature = "gpu")]
+        GPU_FACTOR => {
+            let matching = glim_gpu_mapping::GpuCloudMatching::new(gpu());
+            let localization = glim_localization::Localization::open(matching, params, map);
+            Ok(Box::new(localization.map_err(error)?))
+        }
+        other => Err(factor_not_available(FILE, other)),
     }
 }
 
@@ -291,6 +359,12 @@ impl SubMapping for PassthroughSubMapping {
     fn insert_frame(&mut self, frame: &EstimationFrame) -> Option<SubMap> {
         PassthroughSubMapping::insert_frame(self, frame)
     }
+    fn submap_so_far(&mut self) -> Option<SubMap> {
+        PassthroughSubMapping::submap_so_far(self)
+    }
+    fn discard_unfinished(&mut self) {
+        PassthroughSubMapping::discard_unfinished(self);
+    }
     fn finish(&mut self) -> Option<SubMap> {
         PassthroughSubMapping::finish(self)
     }
@@ -305,6 +379,12 @@ where
     }
     fn insert_frame(&mut self, frame: &EstimationFrame) -> Option<SubMap> {
         glim_mapping::SubMapping::insert_frame(self, frame)
+    }
+    fn submap_so_far(&mut self) -> Option<SubMap> {
+        glim_mapping::SubMapping::submap_so_far(self)
+    }
+    fn discard_unfinished(&mut self) {
+        glim_mapping::SubMapping::discard_unfinished(self);
     }
     fn finish(&mut self) -> Option<SubMap> {
         glim_mapping::SubMapping::finish(self)
@@ -353,13 +433,46 @@ where
     }
 }
 
+impl<M: CloudMatching> Localization for glim_localization::Localization<M>
+where
+    Self: Send,
+{
+    fn map(&self) -> Vec<LiveSubMap> {
+        let submaps = glim_localization::Localization::map(self).iter();
+        let submaps = submaps.map(|submap| LiveSubMap {
+            t_map_origin: submap.t_world_origin,
+            points: submap.points().clone(),
+        });
+        submaps.collect()
+    }
+    fn insert_odometry(&mut self, stamp: f64, t_odom_imu: Pose3) {
+        glim_localization::Localization::insert_odometry(self, stamp, t_odom_imu);
+    }
+    fn insert_submap(&mut self, submap: &SubMap) -> Report {
+        glim_localization::Localization::insert_submap(self, submap)
+    }
+    fn relocalize(&mut self, click: &Click, submap: &SubMap) -> Vec<Report> {
+        glim_localization::Localization::relocalize(self, click, submap)
+    }
+    fn refuse(&self, reason: ClickRefusal) -> Report {
+        glim_localization::Localization::refuse(self, reason)
+    }
+    fn start(&mut self, submap: &SubMap, go_on: &mut dyn FnMut() -> bool) -> Option<Report> {
+        glim_localization::Localization::start(self, submap, go_on)
+    }
+}
+
 /// Stands for a module that is switched off.
-struct Disabled;
+pub(crate) struct Disabled;
 
 impl SubMapping for Disabled {
     fn insert_frame(&mut self, _frame: &EstimationFrame) -> Option<SubMap> {
         None
     }
+    fn submap_so_far(&mut self) -> Option<SubMap> {
+        None
+    }
+    fn discard_unfinished(&mut self) {}
     fn finish(&mut self) -> Option<SubMap> {
         None
     }

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use glim_config::GlobalConfig;
 use glim_graph::factors::{Between, Prior};
-use glim_graph::{FactorGraph, Key, LevenbergMarquardt, NoiseModel, Values, Variable};
+use glim_graph::{
+    FactorGraph, Key, LevenbergMarquardt, NoiseModel, Values, Variable, optimize_like_gtsam,
+};
 use glim_imu::{
     ImuBias, ImuIntegrator, ImuNoise, ImuSample, Integration, NavState, deskew_with_imu_poses,
 };
@@ -36,6 +38,9 @@ pub struct SubMappingParams {
     /// A frame without more points than this does not become a keyframe, unless it is the first.
     pub min_num_points: usize,
     pub keyframe_strategy: KeyframeStrategy,
+    /// A frame also becomes a keyframe if the last one is older than this, s. Otherwise a robot that stands still never
+    /// completes a submap. GLIM does not have it.
+    pub max_keyframe_age: Option<f64>,
 
     /// Factors between consecutive frames (`create_between_factors`, `between_registration_type`).
     pub between_factors: Option<BetweenNoise>,
@@ -143,6 +148,7 @@ impl SubMappingParams {
             max_num_keyframes: limit("max_num_keyframes", 15),
             min_num_points: count("keyframe_update_min_points", 500),
             keyframe_strategy,
+            max_keyframe_age: config.get(MODULE, "keyframe_update_interval_time"),
             between_factors: flag("create_between_factors").then_some(between_noise),
             sampling_rate: float("keyframe_randomsampling_rate", 0.1),
             voxel_resolutions: levels
@@ -263,15 +269,39 @@ impl<M: CloudMatching> SubMapping<M> {
 
         let num_keyframes = self.keyframes.len();
         let max = self.params.max_num_keyframes;
-        max.is_some_and(|max| num_keyframes >= max)
-            .then(|| self.create_submap())
+        if max.is_none_or(|max| num_keyframes < max) {
+            return None;
+        }
+        let submap = self.create_submap();
+        self.discard_unfinished();
+        Some(submap)
     }
 
     /// Makes a submap of the frames that are left (`submit_end_of_sequence`).
     ///
     /// As in C++, the very last frame is still waiting for its successor and gets lost.
     pub fn finish(&mut self) -> Option<SubMap> {
+        let submap = self.submap_so_far();
+        self.discard_unfinished();
+        submap
+    }
+
+    /// Makes a submap of the frames so far, no matter how few, and keeps them: the next submap has them, too, unless
+    /// [`Self::discard_unfinished`] is called. `None` if there are no frames.
+    ///
+    /// A localization needs this if the robot stands still and does not complete a submap. C++:
+    /// `submit_end_of_sequence`.
+    pub fn submap_so_far(&mut self) -> Option<SubMap> {
         (!self.frames.is_empty()).then(|| self.create_submap())
+    }
+
+    /// Forgets the frames of the unfinished submap. The last frame that was inserted still waits for its successor, and
+    /// becomes the first one of the next submap.
+    pub fn discard_unfinished(&mut self) {
+        self.frames.clear();
+        self.keyframes.clear();
+        self.values = Values::new();
+        self.graph = FactorGraph::new();
     }
 
     /// The frames of the unfinished submap, without points.
@@ -424,8 +454,12 @@ impl<M: CloudMatching> SubMapping<M> {
         if cloud.points.len() <= self.params.min_num_points {
             return false;
         }
-        let last_pose = &self.frames[last.index].t_world_imu;
-        let motion = last_pose.between(&frame.t_world_imu);
+        let last_frame = &self.frames[last.index];
+        let is_older = |age| frame.stamp - last_frame.stamp > age;
+        if self.params.max_keyframe_age.is_some_and(is_older) {
+            return true;
+        }
+        let motion = last_frame.t_world_imu.between(&frame.t_world_imu);
         match self.params.keyframe_strategy {
             KeyframeStrategy::Overlap(max) => last.voxelmaps.last().is_none_or(|map| {
                 let source = self.matching.cloud(cloud);
@@ -499,20 +533,19 @@ impl<M: CloudMatching> SubMapping<M> {
         }
     }
 
+    /// Leaves the frames where they are, with optimized `values`.
     fn create_submap(&mut self) -> SubMap {
-        let odom_frames = mem::take(&mut self.frames);
-        let keyframes = mem::take(&mut self.keyframes);
-        let mut values = mem::take(&mut self.values);
-        let mut graph = mem::take(&mut self.graph);
         if self.params.enable_optimization {
             let mut optimizer = LevenbergMarquardt {
                 max_iterations: 20,
                 ..Default::default()
             };
-            values = optimizer.optimize(&mut graph, values);
+            let values = mem::take(&mut self.values);
+            self.values = optimizer.optimize(&mut self.graph, values);
         }
 
-        let mut frames = odom_frames.clone();
+        let values = &self.values;
+        let mut frames = self.frames.clone();
         for (i, frame) in frames.iter_mut().enumerate() {
             frame.t_world_imu = *values.pose3(pose_key(i));
             if self.params.enable_imu {
@@ -529,14 +562,15 @@ impl<M: CloudMatching> SubMapping<M> {
             t_world_origin,
             t_origin_endpoint_l: in_origin(0),
             t_origin_endpoint_r: in_origin(frames.len() - 1),
-            cloud: self.merge(&keyframes, in_origin),
+            cloud: self.merge(in_origin),
             frames,
-            odom_frames,
+            odom_frames: self.frames.clone(),
         }
     }
 
     /// One point per voxel from all keyframes. `pose` gives the pose of a frame in the submap.
-    fn merge(&self, keyframes: &[Keyframe<M>], pose: impl Fn(usize) -> Pose3) -> PointCloud {
+    fn merge(&self, pose: impl Fn(usize) -> Pose3) -> PointCloud {
+        let keyframes = &self.keyframes;
         let poses: Vec<_> = keyframes.iter().map(|k| pose(k.index)).collect();
         let clouds: Vec<_> = keyframes.iter().map(|k| &k.cloud).collect();
         let points = clouds.iter().map(|cloud| &cloud.points[..]);
@@ -584,31 +618,4 @@ fn deskew(frame: &EstimationFrame) -> PointCloud {
         normals: Arc::new(normals),
         covs: Arc::new(covs),
     }
-}
-
-/// GTSAM's own `LevenbergMarquardtOptimizer`. It takes the same steps as [`LevenbergMarquardt`], but stops as
-/// soon as one of them decreases the cost by less than `tolerance`, absolute or relative.
-fn optimize_like_gtsam(
-    graph: &mut FactorGraph,
-    initial: Values,
-    max_iterations: usize,
-    tolerance: f64,
-) -> Values {
-    let cost = graph.clone();
-    let mut last_error = cost.error(&initial);
-    let mut optimizer = LevenbergMarquardt {
-        // One less, because of the `>` in the other optimizer.
-        max_iterations: max_iterations - 1,
-        relative_error_tolerance: tolerance,
-        absolute_error_tolerance: 0.0,
-        termination_criterion: Some(Box::new(move |values| {
-            let error = cost.error(values);
-            let decrease = last_error - error;
-            let converged = decrease <= tolerance || decrease / last_error <= tolerance;
-            last_error = error;
-            converged
-        })),
-        ..Default::default()
-    };
-    optimizer.optimize(graph, initial)
 }

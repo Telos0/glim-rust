@@ -19,6 +19,7 @@ glim-bag = { path = "../bag" }
 glim-config = { path = "../config" }
 glim-golden.workspace = true
 glim-imu = { path = "../imu" }
+glim-localization = { path = "../localization" }
 glim-odometry = { path = "../odometry" }
 glim-points = { path = "../points" }
 glim-preprocess = { path = "../preprocess" }

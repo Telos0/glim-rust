@@ -17,7 +17,8 @@ use glim_smoother::{FixedLagSmootherWithFallback, ImuFactor, Isam2Params, Timest
 use nalgebra::{Vector3, Vector6};
 
 use crate::{
-    Covariances, EstimationFrame, InitialState, NaiveInitialization, RobustInitialization,
+    Covariances, EstimationFrame, InitialState, LooseInitialization, NaiveInitialization,
+    RobustInitialization,
 };
 
 const MODULE: &str = "odometry_estimation";
@@ -114,6 +115,7 @@ struct Params {
 
 enum Initialization {
     Naive(NaiveInitialization),
+    Loose(LooseInitialization),
     Robust(RobustInitialization),
 }
 
@@ -138,12 +140,18 @@ impl Initialization {
             return Ok(Self::Naive(naive));
         }
 
+        let window_size = window_size.unwrap_or(1.0);
         let mode: Option<String> = odometry.get(MODULE, "initialization_mode");
         match mode.as_deref() {
             Some("NAIVE") => Ok(Self::Naive(naive)),
+            Some("LOOSE") => Ok(Self::Loose(LooseInitialization::new(
+                t_lidar_imu,
+                window_size,
+                noise,
+            ))),
             Some("ROBUST") | None => Ok(Self::Robust(RobustInitialization::new(
                 t_lidar_imu,
-                window_size.unwrap_or(1.0),
+                window_size,
                 noise,
             ))),
             Some(mode) => Err(format!("initialization_mode {mode} is not supported")),
@@ -153,6 +161,7 @@ impl Initialization {
     fn insert_imu(&mut self, sample: ImuSample) {
         match self {
             Self::Naive(naive) => naive.insert_imu(&sample),
+            Self::Loose(loose) => loose.insert_imu(sample),
             Self::Robust(robust) => robust.insert_imu(sample),
         }
     }
@@ -160,6 +169,10 @@ impl Initialization {
     fn insert_frame(&mut self, frame: &PreprocessedFrame) -> Option<InitialState> {
         match self {
             Self::Naive(naive) => naive.initial_state(),
+            Self::Loose(loose) => {
+                loose.insert_frame(frame);
+                loose.initial_state()
+            }
             Self::Robust(robust) => {
                 robust.insert_frame(frame);
                 robust.initial_state()

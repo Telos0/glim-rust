@@ -1,0 +1,17 @@
+[package]
+name = "glim-localization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glim-config = { path = "../config" }
+glim-graph = { path = "../graph" }
+glim-lie = { path = "../lie" }
+glim-mapping = { path = "../mapping" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+glim-imu = { path = "../imu" }
+glim-odometry = { path = "../odometry" }
+glim-points = { path = "../points" }

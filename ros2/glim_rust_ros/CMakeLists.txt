@@ -19,10 +19,13 @@ endif()
 option(BUILD_WITH_CUDA "The modules of GLIM's GPU preset. The first build takes about 10 minutes longer" OFF)
 
 find_package(ament_cmake REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 
@@ -44,7 +47,8 @@ corrosion_import_crate(MANIFEST_PATH ${FFI}/Cargo.toml CRATES glim-ffi CRATE_TYP
 add_executable(glim_rosnode src/glim_rosnode.cpp)
 target_include_directories(glim_rosnode PRIVATE ${FFI}/include)
 target_link_libraries(glim_rosnode glim_ffi)
-ament_target_dependencies(glim_rosnode geometry_msgs nav_msgs rclcpp sensor_msgs tf2 tf2_ros)
+ament_target_dependencies(glim_rosnode
+  diagnostic_msgs geometry_msgs nav_msgs rclcpp sensor_msgs std_msgs std_srvs tf2 tf2_ros)
 
 install(TARGETS glim_rosnode DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch rviz DESTINATION share/${PROJECT_NAME})

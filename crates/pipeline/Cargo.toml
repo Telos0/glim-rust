@@ -17,6 +17,7 @@ glim-gpu-mapping = { path = "../gpu_mapping", optional = true }
 glim-gpu-odometry = { path = "../gpu_odometry", optional = true }
 glim-imu = { path = "../imu" }
 glim-lie = { path = "../lie" }
+glim-localization = { path = "../localization" }
 glim-mapping = { path = "../mapping" }
 glim-odometry = { path = "../odometry" }
 glim-preprocess = { path = "../preprocess" }

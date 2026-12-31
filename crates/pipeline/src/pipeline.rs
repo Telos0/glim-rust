@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SendError, Sender, SyncSender, channel, sync_channel,
@@ -9,14 +10,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use glim_config::GlobalConfig;
-use glim_mapping::SubMap;
-use glim_preprocess::{PointCloud2, PreprocessedFrame};
+use glim_preprocess::PointCloud2;
 use nalgebra::Vector3;
 
 use crate::SensorInput;
 use crate::live::Live;
 use crate::modules::GlobalMapping;
-use crate::stages::{Event, GlobalMappingStage, Stage, Stages};
+use crate::stages::{
+    AutomaticStart, Event, Guess, LastInput, LastStage, OdometryInput, Stage, Stages,
+};
 
 /// How many events can wait in front of a stage. With an IMU of 100 Hz and a LiDAR of 10 Hz this is about 9
 /// scans.
@@ -56,7 +58,8 @@ pub enum Execution {
     Live,
 }
 
-/// From sensor messages to a map. The counterpart in GLIM is `GlimROS` without ROS.
+/// From sensor messages to a map, or to the pose of the robot in a map that is there already, see
+/// [`Self::open_localization`]. The counterpart in GLIM is `GlimROS` without ROS.
 ///
 /// The messages have to come in the order in which they were received. Except with [`Execution::Live`], the map
 /// depends only on them, not on timing: each stage gets its input through a single queue, and no stage looks at
@@ -69,8 +72,9 @@ pub struct Pipeline {
     input: SensorInput,
     preprocessing_time: Duration,
     runner: Runner,
-    /// Only with [`Execution::Watched`] and [`Execution::Live`]
+    /// Only with [`Execution::Watched`] and [`Execution::Live`], and for a localization
     live: Option<Arc<Live>>,
+    is_localization: bool,
     num_inserted_scans: usize,
     num_dropped_scans: usize,
 }
@@ -83,6 +87,7 @@ enum Runner {
 
 /// The result of [`Pipeline::finish`].
 pub struct Finished {
+    /// Empty after a localization, whose results are in [`Pipeline::live`].
     pub mapping: Box<dyn GlobalMapping>,
     pub times: Times,
 }
@@ -101,6 +106,7 @@ pub struct Times {
     pub preprocessing: Duration,
     pub odometry: Duration,
     pub sub_mapping: Duration,
+    /// Or the localization
     pub global_mapping: Duration,
 }
 
@@ -115,9 +121,32 @@ impl Pipeline {
         ))
     }
 
-    fn new(input: SensorInput, mut stages: Stages, execution: Execution) -> Self {
-        let is_live = matches!(execution, Execution::Watched | Execution::Live);
-        let live = is_live.then(Arc::<Live>::default);
+    /// Finds and follows the robot in a map, the directory `map`, instead of making one. It needs a click
+    /// ([`Self::relocalize`]) or an `automatic_start`.
+    ///
+    /// The results are in [`Self::live`], with any `execution`. The caller has to take the poses and the reports.
+    /// - Every submap and every click gives a [`Report`](glim_localization::Report), with a new `t_map_odom`. It holds for all
+    ///   scans after [`Report::stamp`](glim_localization::Report::stamp). Together with [`Live::take_pose`] this gives the
+    ///   trajectory. Like a map, it does not depend on timing, except with [`Execution::Live`].
+    /// - A robot takes [`Live::t_map_odom`] instead, as soon as it has the pose of a scan.
+    ///
+    /// # Errors
+    /// Like [`Self::open`], or if there is no map.
+    pub fn open_localization(
+        config: &GlobalConfig,
+        map: &Path,
+        automatic_start: Option<AutomaticStart>,
+        execution: Execution,
+    ) -> Result<Self, String> {
+        let input = SensorInput::open(config)?;
+        let stages = Stages::open_localization(config, map, automatic_start)?;
+        Ok(Self::new(input, stages, execution))
+    }
+
+    pub(crate) fn new(input: SensorInput, mut stages: Stages, execution: Execution) -> Self {
+        let is_localization = matches!(stages.last, LastStage::Localization(_));
+        let has_live = is_localization || matches!(execution, Execution::Watched | Execution::Live);
+        let live = has_live.then(Arc::<Live>::default);
         if let Some(live) = &live {
             stages.connect(live);
         }
@@ -137,6 +166,7 @@ impl Pipeline {
                 },
             },
             live,
+            is_localization,
             num_inserted_scans: 0,
             num_dropped_scans: 0,
         }
@@ -177,9 +207,33 @@ impl Pipeline {
             return Ok(false);
         }
         let scan = timed(&mut self.preprocessing_time, || self.input.preprocess(&raw));
-        self.insert(Event::Data(scan))?;
+        self.insert(Event::Data(OdometryInput::Scan(scan)))?;
         self.num_inserted_scans += 1;
         Ok(true)
+    }
+
+    /// Searches the robot around a guess, such as a click of the user. The result comes later, as a report in
+    /// [`Self::live`].
+    ///
+    /// The guess goes through the same queues as the scans, so it belongs to the latest scan that the odometry has processed,
+    /// and the result only depends on the input. It ends an automatic start. With [`Execution::Live`], this also stops an
+    /// attempt that is already running.
+    ///
+    /// # Errors
+    /// Like [`Self::insert_imu`], or if this is not a localization.
+    pub fn relocalize(&mut self, guess: Guess) -> Result<(), String> {
+        if !self.is_localization {
+            return Err("there is no localization in this pipeline, it makes a map".into());
+        }
+        if let (Some(live), true) = (&self.live, self.has_unlimited_queue()) {
+            live.urgent_click();
+        }
+        self.insert(Event::Data(OdometryInput::Guess(guess)))
+    }
+
+    /// Only with [`Execution::Live`]
+    fn has_unlimited_queue(&self) -> bool {
+        matches!(&self.runner, Runner::Threads(threads) if matches!(threads.queue, FirstQueue::Unlimited(_)))
     }
 
     fn is_behind(&self) -> bool {
@@ -203,20 +257,17 @@ impl Pipeline {
         matches!(self.runner, Runner::Stopped(_))
     }
 
-    /// The results while the map is being made. Only with [`Execution::Watched`] and [`Execution::Live`].
+    /// The results while the map is being made. Only with [`Execution::Watched`] and [`Execution::Live`]. A localization
+    /// always has them.
     pub fn live(&self) -> Option<&Arc<Live>> {
         self.live.as_ref()
     }
 
-    fn insert(&mut self, event: Event<PreprocessedFrame>) -> Result<(), String> {
+    fn insert(&mut self, event: Event<OdometryInput>) -> Result<(), String> {
         match mem::replace(&mut self.runner, Runner::Stopped(Failure::default())) {
             Runner::Threads(threads) => {
                 if threads.queue.send(event).is_err() {
-                    let failure = threads.finish().err();
-                    let failure = failure.expect("the threads only stop early after an error");
-                    let error = failure.error.clone();
-                    self.runner = Runner::Stopped(failure);
-                    return Err(error);
+                    return Err(self.stop(threads));
                 }
                 self.runner = Runner::Threads(threads);
             }
@@ -234,6 +285,30 @@ impl Pipeline {
             }
         }
         Ok(())
+    }
+
+    /// Finds out whether a stage has failed. Inserting something also does, but not if there is no input any more.
+    ///
+    /// # Errors
+    /// Like [`Self::insert_imu`]
+    pub fn check(&mut self) -> Result<(), String> {
+        match mem::replace(&mut self.runner, Runner::Stopped(Failure::default())) {
+            Runner::Threads(threads) if threads.has_ended() => return Err(self.stop(threads)),
+            runner => self.runner = runner,
+        }
+        match &self.runner {
+            Runner::Stopped(failure) => Err(stopped(&failure.error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes the error of the threads. They only end early after one.
+    fn stop(&mut self, threads: Threads) -> String {
+        let failure = threads.finish().err();
+        let failure = failure.expect("the threads only stop early after an error");
+        let error = failure.error.clone();
+        self.runner = Runner::Stopped(failure);
+        error
     }
 
     /// Processes everything that is still waiting, and improves the map a last time.
@@ -280,12 +355,10 @@ fn timed<T>(time: &mut Duration, f: impl FnOnce() -> T) -> T {
 
 /// The stages one after the other in the thread of the caller.
 impl Stages {
-    fn insert(&mut self, event: Event<PreprocessedFrame>, times: &mut Times) -> Result<(), String> {
+    fn insert(&mut self, event: Event<OdometryInput>, times: &mut Times) -> Result<(), String> {
         for frame in timed(&mut times.odometry, || self.odometry.insert(event))? {
             for submap in timed(&mut times.sub_mapping, || self.sub_mapping.insert(frame))? {
-                timed(&mut times.global_mapping, || {
-                    self.global_mapping.insert(submap)
-                })?;
+                timed(&mut times.global_mapping, || self.last.insert(submap))?;
             }
         }
         Ok(())
@@ -295,7 +368,7 @@ impl Stages {
         let Self {
             odometry,
             mut sub_mapping,
-            mut global_mapping,
+            mut last,
         } = self;
         let mut submaps = Vec::new();
         for frame in timed(&mut times.odometry, || odometry.finish())? {
@@ -304,12 +377,12 @@ impl Stages {
         submaps.extend(timed(&mut times.sub_mapping, || sub_mapping.finish())?);
         timed(&mut times.global_mapping, || {
             for submap in submaps {
-                global_mapping.insert(submap)?;
+                last.insert(submap)?;
             }
-            global_mapping.finish()
+            last.finish()
         })?;
         Ok(Finished {
-            mapping: global_mapping.into_mapping(),
+            mapping: last.into_mapping(),
             times,
         })
     }
@@ -322,20 +395,17 @@ struct Threads {
     odometry: StageThread<Duration>,
     sub_mapping: StageThread<Duration>,
     /// Returns the map in any case, and the error if there was one.
-    global_mapping: JoinHandle<(Finished, Option<String>)>,
+    last: JoinHandle<(Finished, Option<String>)>,
 }
 
 enum FirstQueue {
-    Limited(SyncSender<Event<PreprocessedFrame>>),
+    Limited(SyncSender<Event<OdometryInput>>),
     /// For [`Execution::Live`], where the pipeline limits the scans in it. IMU samples need little memory.
-    Unlimited(Sender<Event<PreprocessedFrame>>),
+    Unlimited(Sender<Event<OdometryInput>>),
 }
 
 impl FirstQueue {
-    fn send(
-        &self,
-        event: Event<PreprocessedFrame>,
-    ) -> Result<(), SendError<Event<PreprocessedFrame>>> {
+    fn send(&self, event: Event<OdometryInput>) -> Result<(), SendError<Event<OdometryInput>>> {
         match self {
             Self::Limited(queue) => queue.send(event),
             Self::Unlimited(queue) => queue.send(event),
@@ -372,40 +442,51 @@ impl Threads {
     fn connect(
         stages: Stages,
         queue: FirstQueue,
-        scans: Receiver<Event<PreprocessedFrame>>,
+        scans: Receiver<Event<OdometryInput>>,
         queue_length: usize,
         optimization_interval: Option<Duration>,
     ) -> Self {
         let Stages {
             odometry,
             sub_mapping,
-            global_mapping,
+            last,
         } = stages;
+        // Only `Execution::Live` has it.
+        let is_live = optimization_interval.is_some();
         let (frame_queue, frames) = sync_channel(queue_length);
         let (submap_queue, submaps) = sync_channel(queue_length);
         Self {
             queue,
-            odometry: spawn("odometry", || run(odometry, scans, frame_queue)),
-            sub_mapping: spawn("submapping", || run(sub_mapping, frames, submap_queue)),
-            global_mapping: spawn("global mapping", move || {
-                run_global_mapping(global_mapping, submaps, optimization_interval)
+            odometry: spawn("odometry", move || {
+                run(odometry, scans, frame_queue, is_live)
+            }),
+            sub_mapping: spawn("submapping", move || {
+                run(sub_mapping, frames, submap_queue, is_live)
+            }),
+            last: spawn(last.name(), move || {
+                run_last(last, submaps, optimization_interval)
             }),
         }
+    }
+
+    /// Whether one of them has ended before [`Self::finish`].
+    fn has_ended(&self) -> bool {
+        self.odometry.is_finished() || self.sub_mapping.is_finished() || self.last.is_finished()
     }
 
     fn finish(self) -> Result<Finished, Failure> {
         drop(self.queue);
         let odometry = join(self.odometry);
         let sub_mapping = join(self.sub_mapping);
-        let global_mapping = self.global_mapping.join();
-        let (mut finished, global_error) = global_mapping.expect("it catches its panics");
+        let last = self.last.join();
+        let (mut finished, last_error) = last.expect("it catches its panics");
         // The time of a thread that has failed is not known.
         finished.times.odometry = *odometry.as_ref().unwrap_or(&Duration::ZERO);
         finished.times.sub_mapping = *sub_mapping.as_ref().unwrap_or(&Duration::ZERO);
         let errors = [
             odometry.err().flatten(),
             sub_mapping.err().flatten(),
-            global_error,
+            last_error,
         ];
         match errors.into_iter().flatten().next() {
             None => Ok(finished),
@@ -418,9 +499,9 @@ impl Threads {
 }
 
 /// The work of the last thread. It keeps the map if there is an error or a panic.
-fn run_global_mapping(
-    mut stage: GlobalMappingStage,
-    submaps: Receiver<Event<SubMap>>,
+fn run_last(
+    mut stage: LastStage,
+    submaps: Receiver<Event<LastInput>>,
     optimization_interval: Option<Duration>,
 ) -> (Finished, Option<String>) {
     let mut times = Times::default();
@@ -455,7 +536,7 @@ fn run_global_mapping(
     let result = catch_unwind(AssertUnwindSafe(work));
     let error = match result {
         Ok(result) => result.err(),
-        Err(panic) => Some(format!("global mapping: {}", panic_message(panic))),
+        Err(panic) => Some(format!("{}: {}", stage.name(), panic_message(panic))),
     };
     let mapping = stage.into_mapping();
     (Finished { mapping, times }, error)
@@ -466,14 +547,26 @@ fn run<S: Stage>(
     mut stage: S,
     input: Receiver<Event<S::Input>>,
     output: SyncSender<Event<S::Output>>,
+    is_live: bool,
 ) -> Result<Duration, Option<String>> {
     let send_all = |events: Vec<Event<S::Output>>| {
         let mut events = events.into_iter();
         events.try_for_each(|event| output.send(event).map_err(|_| None))
     };
     let mut time = Duration::ZERO;
-    for event in input {
-        send_all(timed(&mut time, || stage.insert(event)).map_err(Some)?)?;
+    loop {
+        let event = match stage.deadline().filter(|_| is_live) {
+            // Takes what is waiting first, even if the time has come.
+            Some(at) => input.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        send_all(match event {
+            Ok(event) => timed(&mut time, || stage.insert(event)).map_err(Some)?,
+            Err(RecvTimeoutError::Timeout) => {
+                stage.give_up().map(Event::Data).into_iter().collect()
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        })?;
     }
     send_all(timed(&mut time, || stage.finish()).map_err(Some)?)?;
     Ok(time)
@@ -508,12 +601,12 @@ pub fn panic_message(panic: Box<dyn Any + Send>) -> String {
 mod tests {
     use glim_imu::{ImuBias, ImuSample};
     use glim_lie::Pose3;
-    use glim_mapping::{CompactCloud, PointCloud};
+    use glim_mapping::{CompactCloud, PointCloud, SubMap};
     use glim_odometry::{EstimationFrame, OdometryUpdate};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use glim_preprocess::{PointField, Stamp};
+    use glim_preprocess::{PointField, PreprocessedFrame, Stamp};
 
     use super::*;
     use crate::modules::{Odometry, SubMapping};
@@ -605,6 +698,10 @@ mod tests {
                 odom_frames: vec![frame.clone()],
             })
         }
+        fn submap_so_far(&mut self) -> Option<SubMap> {
+            None
+        }
+        fn discard_unfinished(&mut self) {}
         fn finish(&mut self) -> Option<SubMap> {
             None
         }
@@ -650,7 +747,11 @@ mod tests {
                 stamp: i as f64,
                 ..Default::default()
             };
-            if threads.queue.send(Event::Data(scan)).is_err() {
+            if threads
+                .queue
+                .send(Event::Data(OdometryInput::Scan(scan)))
+                .is_err()
+            {
                 break;
             }
         }
@@ -800,7 +901,12 @@ mod tests {
             assert_eq!(count(), 0);
             for i in 1..=2 {
                 let scan = PreprocessedFrame::default();
-                assert!(threads.queue.send(Event::Data(scan)).is_ok());
+                assert!(
+                    threads
+                        .queue
+                        .send(Event::Data(OdometryInput::Scan(scan)))
+                        .is_ok()
+                );
                 // Three optimizations move the submap, the fourth does not, and is the last one.
                 let expected = if live { 4 * i } else { 0 };
                 let start = Instant::now();

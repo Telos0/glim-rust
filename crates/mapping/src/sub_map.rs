@@ -102,7 +102,7 @@ impl CompactCloud {
         }
     }
 
-    pub(crate) fn to_f64(&self) -> PointCloud {
+    pub fn to_f64(&self) -> PointCloud {
         let symmetric = |c: &[f32; 6]| {
             let [xx, xy, xz, yy, yz, zz] = c.map(f64::from);
             Matrix3::new(xx, xy, xz, xy, yy, yz, xz, yz, zz)

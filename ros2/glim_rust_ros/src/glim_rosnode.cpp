@@ -1,8 +1,9 @@
 // Derived from glim_ros2 (glim_rosnode.cpp, glim_ros.cpp, rviz_viewer.cpp, ros_qos.cpp), MIT License.
 // Copyright (c) 2024 koide3
 
-// The ROS2 node of glim-rust. It passes the messages to the library behind glim.h and publishes the results. All
-// work but the preprocessing of a scan is done in the threads of the library.
+// The ROS2 node of glim-rust. It makes a map, or finds and follows the robot in a finished one. It passes the messages to
+// the library behind glim.h and publishes the results. All work but the preprocessing of a scan is done in the threads
+// of the library.
 
 #include <algorithm>
 #include <chrono>
@@ -12,15 +13,22 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rmw/qos_string_conversions.h>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/float32.hpp>
+#include <std_srvs/srv/trigger.hpp>
 
 #include "glim.h"
 #include "ros_compatibility.hpp"
@@ -31,6 +39,12 @@ static tf2::Transform to_tf2(const GlimPose& pose) {
   const double* q = pose.orientation;
   const double* p = pose.position;
   return tf2::Transform(tf2::Quaternion(q[0], q[1], q[2], q[3]), tf2::Vector3(p[0], p[1], p[2]));
+}
+
+static GlimPose to_glim(const tf2::Transform& pose) {
+  const tf2::Vector3 p = pose.getOrigin();
+  const tf2::Quaternion q = pose.getRotation();
+  return {{p.x(), p.y(), p.z()}, {q.x(), q.y(), q.z(), q.w()}};
 }
 
 static geometry_msgs::msg::Transform to_transform(const tf2::Transform& pose) {
@@ -66,12 +80,24 @@ public:
   GlimNode() : Node("glim_ros") {
     const auto config_path = declare_parameter<std::string>("config_path", "");
     dump_path_ = declare_parameter<std::string>("dump_path", "/tmp/dump");
+    map_path_ = declare_parameter<std::string>("map_path", "");
     if (config_path.empty()) {
       throw std::runtime_error("the parameter config_path is needed: a directory with the config.json of GLIM");
     }
     GlimHandle* glim = nullptr;
-    if (glim_create(config_path.c_str(), &glim) != GLIM_OK) {
-      throw std::runtime_error(glim_last_error());
+    if (!is_localization()) {
+      if (glim_create(config_path.c_str(), &glim) != GLIM_OK) {
+        throw std::runtime_error(glim_last_error());
+      }
+      t_map_odom_ = tf2::Transform::getIdentity();
+    } else {
+      const bool is_automatic = declare_parameter<bool>("auto_global_localization", false);
+      GlimAutomaticStart start;
+      start.interval = declare_parameter<double>("global_localization_retry_interval", 10.0);
+      start.max_attempts = std::max<int64_t>(declare_parameter<int64_t>("global_localization_max_attempts", 5), 0);
+      if (glim_create_localization(config_path.c_str(), map_path_.c_str(), is_automatic ? &start : nullptr, &glim) != GLIM_OK) {
+        throw std::runtime_error(glim_last_error());
+      }
     }
     glim_.reset(glim);
 
@@ -82,7 +108,6 @@ public:
     map_frame_ = parameter("map_frame_id").value_or("map");
     publish_imu2lidar_ = parameter("publish_imu2lidar").value_or("true") == "true";
     tf_time_offset_ = std::stod(parameter("tf_time_offset").value_or("1e-6"));
-    t_map_odom_.setIdentity();
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     if (!base_frame_.empty()) {
@@ -101,13 +126,20 @@ public:
     points_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       points_topic, qos("points_qos", std::nullopt), [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) { insert_points(*msg); });
     timer_ = create_wall_timer(5ms, [this] { publish_results(); });
-    RCLCPP_INFO(get_logger(), "IMU: %s, points: %s, map: %s", imu_topic.c_str(), points_topic.c_str(), dump_path_.c_str());
+    if (is_localization()) {
+      open_localization();
+    }
+    RCLCPP_INFO(get_logger(), "IMU: %s, points: %s, map: %s", imu_topic.c_str(), points_topic.c_str(),
+      (is_localization() ? map_path_ : dump_path_).c_str());
   }
 
-  // Also works after an error, with the map made so far. Returns false if anything went wrong.
-  bool save() {
-    RCLCPP_INFO(get_logger(), "finishing the map, %lu scans were dropped, %lu gaps in the IMU data",
+  // Saves the map, if one was made. Also works after an error, with the map made so far. Returns false if anything went wrong.
+  bool finish() {
+    RCLCPP_INFO(get_logger(), "finishing%s, %lu scans were dropped, %lu gaps in the IMU data", is_localization() ? "" : " the map",
       static_cast<unsigned long>(glim_num_dropped_scans(glim_.get())), num_imu_gaps_);
+    if (is_localization()) {
+      return !has_failed_;
+    }
     const int code = glim_save(glim_.get(), dump_path_.c_str());
     if (code != GLIM_OK) {
       RCLCPP_ERROR(get_logger(), "%s", glim_last_error());
@@ -120,6 +152,141 @@ public:
   }
 
 private:
+  using DiagnosticStatus = diagnostic_msgs::msg::DiagnosticStatus;
+
+  bool is_localization() const { return !map_path_.empty(); }
+
+  void open_localization() {
+    score_pub_ = create_publisher<std_msgs::msg::Float32>("~/loc_score", 10);
+    result_pub_ = create_publisher<std_msgs::msg::Float32>("~/reloc_result", 10);
+    state_pub_ = create_publisher<DiagnosticStatus>("~/loc_state", rclcpp::QoS(1).reliable().transient_local());
+    publish_state(GLIM_STATE_NOT_LOCATED, 0.0, 0.0);
+
+    initial_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      "/initialpose", 10, [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) { on_initial_pose(*msg); });
+    // Only a position. The heading is that of the last /initialpose.
+    relocalize_point_sub_ = create_subscription<geometry_msgs::msg::Point>("~/relocalize_point", 10, [this](geometry_msgs::msg::Point::ConstSharedPtr msg) {
+      relocalize(tf2::Transform(clicked_rotation_, tf2::Vector3(msg->x, msg->y, msg->z)), std::nullopt);
+    });
+    clicked_point_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
+      "/clicked_point", 10, [this](geometry_msgs::msg::PointStamped::ConstSharedPtr msg) { on_clicked_point(*msg); });
+    // The map was read before this service exists, so it only tells those who wait for the map.
+    load_map_srv_ = create_service<std_srvs::srv::Trigger>(
+      "~/load_map", [this](std_srvs::srv::Trigger::Request::ConstSharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        response->success = true;
+        response->message = "the map is loaded: " + map_path_;
+      });
+  }
+
+  void on_initial_pose(const geometry_msgs::msg::PoseWithCovarianceStamped& msg) {
+    if (msg.header.frame_id != map_frame_) {
+      refuse_click("/initialpose is in the frame '" + msg.header.frame_id + "', not in '" + map_frame_ + "'");
+      return;
+    }
+    const auto& p = msg.pose.pose.position;
+    const auto& q = msg.pose.pose.orientation;
+    clicked_rotation_ = tf2::Quaternion(q.x, q.y, q.z, q.w);
+    // RViz always sends z = 0, and a variance of 0 for it. Whoever knows the height of the floor sets a variance.
+    const bool has_height = msg.pose.covariance[14] > 0.0;
+    relocalize(tf2::Transform(clicked_rotation_, tf2::Vector3(p.x, p.y, p.z)), has_height ? std::optional<double>(p.z) : std::nullopt);
+  }
+
+  // RViz can not give a height with /initialpose, but a point of the map, on the floor.
+  void on_clicked_point(const geometry_msgs::msg::PointStamped& msg) {
+    if (msg.header.frame_id != map_frame_) {
+      RCLCPP_WARN(get_logger(), "ignore /clicked_point in the frame '%s', not in '%s'", msg.header.frame_id.c_str(), map_frame_.c_str());
+      return;
+    }
+    clicked_floor_ = msg.point.z;
+    RCLCPP_INFO(get_logger(), "the next click is on a floor at the height %.2f m", msg.point.z);
+  }
+
+  // `floor` is the height of the floor in the map. If it is not given, the one of the last /clicked_point counts, once.
+  void relocalize(tf2::Transform t_map_base, std::optional<double> floor) {
+    const auto clicked_floor = std::exchange(clicked_floor_, std::nullopt);
+    floor = floor ? floor : clicked_floor;
+    if (floor) {
+      t_map_base.getOrigin().setZ(*floor);
+    }
+    if (!t_imu_lidar_) {
+      refuse_click("the odometry has no pose yet, or there is no data");
+      return;
+    }
+    tf2::Transform t_map_lidar = t_map_base;
+    // Without a base frame, the click is the pose of the LiDAR.
+    if (!base_frame_.empty()) {
+      const auto t_imu_base = find_t_imu_base(rclcpp::Time(0, 0, RCL_ROS_TIME));
+      if (!t_imu_base) {
+        refuse_click("the transform from " + imu_frame_ + " to " + base_frame_ + " is not known");
+        return;
+      }
+      t_map_lidar = t_map_base * t_imu_base->inverse() * *t_imu_lidar_;
+    }
+    const GlimPose guess = to_glim(t_map_lidar);
+    const int code = glim_relocalize(glim_.get(), &guess, floor ? &*floor : nullptr);
+    if (code == GLIM_ERROR_ARGUMENT) {
+      refuse_click(glim_last_error());
+    } else if (check(code) == GLIM_OK) {
+      const tf2::Vector3& p = t_map_base.getOrigin();
+      RCLCPP_INFO(get_logger(), "searching around the click at (%.2f, %.2f)", p.x(), p.y());
+    }
+  }
+
+  // Somebody may wait for the answer.
+  void refuse_click(const std::string& reason) {
+    RCLCPP_WARN(get_logger(), "click: refused, %s", reason.c_str());
+    publish_number(*result_pub_, -1.0);
+  }
+
+  static void publish_number(rclcpp::Publisher<std_msgs::msg::Float32>& publisher, double number) {
+    std_msgs::msg::Float32 msg;
+    msg.data = number;
+    publisher.publish(msg);
+  }
+
+  void publish_report(const GlimReport& report) {
+    char text[256];
+    check(glim_report_text(glim_.get(), text, sizeof(text)));
+    const bool is_accepted = report.decision == GLIM_DECISION_ACCEPTED;
+    if (is_accepted || report.decision == GLIM_DECISION_NOT_LOCATED) {
+      RCLCPP_INFO(get_logger(), "%s", text);
+    } else {
+      RCLCPP_WARN(get_logger(), "%s", text);
+    }
+
+    const bool is_submap = report.subject == GLIM_REPORT_SUBMAP;
+    if (!std::isnan(report.overlap) && (is_submap || is_accepted)) {
+      publish_number(*score_pub_, report.overlap);
+    }
+    // A click that was replaced gets no answer, because the message can not say which click it is about.
+    if (!is_submap && report.decision != GLIM_DECISION_REPLACED) {
+      publish_number(*result_pub_, is_accepted ? report.overlap : -1.0);
+    }
+    publish_state(report.state, report.distance, report.time);
+  }
+
+  // `distance` and `time` since the last submap that was found in the map
+  void publish_state(int state, double distance, double time) {
+    DiagnosticStatus msg;
+    msg.name = "localization";
+    if (state == GLIM_STATE_NOT_LOCATED) {
+      msg.level = DiagnosticStatus::STALE;
+      msg.message = "not located";
+    } else if (state == GLIM_STATE_TRACKING) {
+      msg.level = DiagnosticStatus::OK;
+      msg.message = "tracking";
+    } else {
+      msg.level = state == GLIM_STATE_LOST ? DiagnosticStatus::ERROR : DiagnosticStatus::WARN;
+      msg.message = state == GLIM_STATE_LOST ? "lost" : "dead reckoning";
+      msg.values.resize(2);
+      msg.values[0].key = "distance";
+      msg.values[0].value = std::to_string(distance);
+      msg.values[1].key = "time";
+      msg.values[1].value = std::to_string(time);
+    }
+    state_pub_->publish(msg);
+  }
+
   // A parameter in the module glim_ros of config_ros.json.
   std::optional<std::string> parameter(const std::string& name) const {
     char text[1024];
@@ -248,7 +415,7 @@ private:
     }
   }
 
-  // After an error that ends the processing, the node ends too, and saves the map in main.
+  // After an error that ends the processing, the node ends too. If it makes a map, it saves it in main.
   int check(int code) {
     if (code == GLIM_ERROR_MESSAGE) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "skip a scan: %s", glim_last_error());
@@ -263,11 +430,22 @@ private:
   void publish_results() {
     GlimMap map;
     if (check(glim_poll_map(glim_.get(), &map)) == GLIM_OK) {
-      t_map_odom_ = to_tf2(map.t_map_odom);
+      // The one of a localization comes once.
+      if (!is_localization()) {
+        t_map_odom_ = to_tf2(map.t_map_odom);
+      }
       new_map_points_ = map.num_points;
+    }
+    GlimReport report;
+    while (is_localization() && check(glim_poll_report(glim_.get(), &report)) == GLIM_OK) {
+      publish_report(report);
     }
     GlimOdometry odometry;
     while (check(glim_poll_odometry(glim_.get(), &odometry)) == GLIM_OK) {
+      GlimPose t_map_odom;
+      if (is_localization() && check(glim_t_map_odom(glim_.get(), &t_map_odom)) == GLIM_OK) {
+        t_map_odom_ = to_tf2(t_map_odom);
+      }
       publish_odometry(odometry);
     }
     GlimScan scan;
@@ -295,6 +473,7 @@ private:
       imu_frame_ = lidar_frame_;
     }
     const tf2::Transform t_odom_imu = to_tf2(odometry.t_odom_imu);
+    t_imu_lidar_ = to_tf2(odometry.t_imu_lidar);
     const auto stamp = to_time(odometry.stamp);
     publish_tf(odometry, t_odom_imu);
 
@@ -315,11 +494,33 @@ private:
     odom.twist.twist.angular.z = odometry.angular_velocity[2];
     odom_pub_->publish(odom);
 
-    geometry_msgs::msg::PoseStamped pose;
-    pose.header.stamp = stamp;
-    pose.header.frame_id = map_frame_;
-    pose.pose = to_pose(t_map_odom_ * t_odom_imu);
-    pose_pub_->publish(pose);
+    if (t_map_odom_) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header.stamp = stamp;
+      pose.header.frame_id = map_frame_;
+      pose.pose = to_pose(*t_map_odom_ * t_odom_imu);
+      pose_pub_->publish(pose);
+    }
+  }
+
+  // The pose of the base in the IMU frame. Only after the first pose of the odometry.
+  std::optional<tf2::Transform> find_t_imu_base(const rclcpp::Time& stamp) {
+    if (base_frame_.empty() || base_frame_ == imu_frame_) {
+      return tf2::Transform::getIdentity();
+    }
+    // From the configuration, so that nobody else has to publish it.
+    if (base_frame_ == lidar_frame_) {
+      return t_imu_lidar_;
+    }
+    try {
+      const auto found = tf_buffer_->lookupTransform(imu_frame_, base_frame_, stamp).transform;
+      const auto& r = found.rotation;
+      const auto& t = found.translation;
+      return tf2::Transform(tf2::Quaternion(r.x, r.y, r.z, r.w), tf2::Vector3(t.x, t.y, t.z));
+    } catch (const tf2::TransformException& e) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "no transform from %s to %s: %s", imu_frame_.c_str(), base_frame_.c_str(), e.what());
+      return std::nullopt;
+    }
   }
 
   // map -> odom -> base, and IMU -> LiDAR
@@ -334,24 +535,21 @@ private:
       transforms.push_back(transform);
     };
 
-    if (base_frame_.empty() || base_frame_ == imu_frame_) {
-      add(odom_frame_, imu_frame_, t_odom_imu);
-    } else {
-      try {
-        const auto found = tf_buffer_->lookupTransform(imu_frame_, base_frame_, to_time(odometry.stamp)).transform;
-        const auto& r = found.rotation;
-        const auto& t = found.translation;
-        const tf2::Transform t_imu_base(tf2::Quaternion(r.x, r.y, r.z, r.w), tf2::Vector3(t.x, t.y, t.z));
-        add(odom_frame_, base_frame_, t_odom_imu * t_imu_base);
-      } catch (const tf2::TransformException& e) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "no transform from %s to %s: %s", imu_frame_.c_str(), base_frame_.c_str(), e.what());
-      }
+    if (const auto t_imu_base = find_t_imu_base(to_time(odometry.stamp))) {
+      add(odom_frame_, base_frame_.empty() ? imu_frame_ : base_frame_, t_odom_imu * *t_imu_base);
     }
-    add(map_frame_, odom_frame_, t_map_odom_);
+    if (t_map_odom_) {
+      add(map_frame_, odom_frame_, *t_map_odom_);
+    }
     // The original publishes the inverse here (rviz_viewer.cpp:281), which contradicts its own LiDAR poses.
     // Some drivers use one frame for both sensors.
     if (publish_imu2lidar_ && imu_frame_ != lidar_frame_) {
-      add(imu_frame_, lidar_frame_, to_tf2(odometry.t_imu_lidar));
+      // A frame can not have two parents.
+      if (base_frame_ == lidar_frame_) {
+        add(lidar_frame_, imu_frame_, t_imu_lidar_->inverse());
+      } else {
+        add(imu_frame_, lidar_frame_, *t_imu_lidar_);
+      }
     }
     tf_broadcaster_->sendTransform(transforms);
   }
@@ -387,6 +585,8 @@ private:
   std::unique_ptr<GlimHandle, Destroy> glim_;
   bool has_failed_ = false;
   std::string dump_path_;
+  // Empty if a map is made
+  std::string map_path_;
 
   // The first three are taken from the messages if the configuration does not have them.
   std::string imu_frame_, lidar_frame_, base_frame_, odom_frame_, map_frame_;
@@ -398,7 +598,10 @@ private:
   int num_imu_intervals_ = 0;
   unsigned long num_imu_gaps_ = 0;
 
-  tf2::Transform t_map_odom_;
+  // Not set as long as a localization has not found the robot
+  std::optional<tf2::Transform> t_map_odom_;
+  // From the configuration. Known with the first pose of the odometry
+  std::optional<tf2::Transform> t_imu_lidar_;
   // Number of points of a map that was not published yet
   std::optional<size_t> new_map_points_;
   std::optional<std::chrono::steady_clock::time_point> last_map_time_;
@@ -413,6 +616,17 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr points_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
+
+  // Only for a localization
+  tf2::Quaternion clicked_rotation_ = tf2::Quaternion::getIdentity();
+  // The height of the last /clicked_point, until the next click
+  std::optional<double> clicked_floor_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr score_pub_, result_pub_;
+  rclcpp::Publisher<DiagnosticStatus>::SharedPtr state_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Point>::SharedPtr relocalize_point_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr clicked_point_sub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr load_map_srv_;
 };
 
 int main(int argc, char** argv) {
@@ -422,7 +636,7 @@ int main(int argc, char** argv) {
     rclcpp::spin(node);
     // Only rclcpp::shutdown removes the signal handlers, and without them another Ctrl-C would end the program before
     // the map is saved. With `ros2 launch` there are always two: from the terminal and from launch.
-    const bool is_ok = node->save();
+    const bool is_ok = node->finish();
     rclcpp::shutdown();
     return is_ok ? 0 : 1;
   } catch (const std::exception& e) {

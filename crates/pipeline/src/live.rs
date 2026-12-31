@@ -1,7 +1,7 @@
 // The anchor of the odometry is derived from glim_ros2 (rviz_viewer.cpp) and glim (trajectory_manager.cpp),
 // MIT License. Copyright (c) 2024 koide3
 
-//! What a robot needs while the map is being made.
+//! What a robot needs while the map is being made, or while it drives in one.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glim_lie::Pose3;
+use glim_localization::Report;
 use glim_mapping::{CompactCloud, SubMap};
 use glim_odometry::OdometryUpdate;
 use nalgebra::Vector3;
@@ -38,7 +39,8 @@ pub struct LiveScan {
 /// The map after an update of the global mapping.
 #[derive(Debug, Clone)]
 pub struct LiveMap {
-    /// Corrects the drift of the odometry: `t_map_odom * t_odom_imu` is the pose in the map.
+    /// Corrects the drift of the odometry: `t_map_odom * t_odom_imu` is the pose in the map. A localization gives the map
+    /// before it knows this, see [`Live::t_map_odom`].
     pub t_map_odom: Pose3,
     pub submaps: Vec<LiveSubMap>,
 }
@@ -61,11 +63,25 @@ pub struct Live {
     scan: Mutex<Option<LiveScan>>,
     /// Only the latest one, if the caller has not taken it yet
     map: Mutex<Option<LiveMap>>,
+    /// Only for a localization
+    t_map_odom: Mutex<Option<Pose3>>,
+    /// Clicks that must not wait for a search without a click, see [`Execution::Live`](crate::Execution::Live).
+    num_urgent_clicks: AtomicUsize,
+    /// Not taken by the caller yet, oldest first
+    reports: Mutex<VecDeque<Report>>,
 }
 
 impl Live {
     pub(crate) fn num_processed_scans(&self) -> usize {
         self.num_processed_scans.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn num_urgent_clicks(&self) -> usize {
+        self.num_urgent_clicks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn urgent_click(&self) {
+        self.num_urgent_clicks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `update` is `None` during the initialization.
@@ -106,6 +122,18 @@ impl Live {
         });
     }
 
+    pub(crate) fn map_loaded(&self, submaps: Vec<LiveSubMap>) {
+        *self.map.lock().unwrap() = Some(LiveMap {
+            t_map_odom: Pose3::identity(),
+            submaps,
+        });
+    }
+
+    pub(crate) fn report(&self, report: Report) {
+        *self.t_map_odom.lock().unwrap() = report.t_map_odom;
+        self.reports.lock().unwrap().push_back(report);
+    }
+
     /// The pose of the oldest scan that was not taken yet.
     pub fn take_pose(&self) -> Option<ScanPose> {
         self.poses.lock().unwrap().pop_front()
@@ -116,9 +144,22 @@ impl Live {
         self.scan.lock().unwrap().take()
     }
 
-    /// The map, if it has changed since the last call.
+    /// The map, if it has changed since the last call. The one of a localization comes once.
     pub fn take_map(&self) -> Option<LiveMap> {
         self.map.lock().unwrap().take()
+    }
+
+    /// Only for a localization: its newest correction. For a robot: `t_map_odom * pose.t_odom_imu` is where it is now, if
+    /// `pose` is that of the newest scan. `None` before the first relocalization.
+    ///
+    /// Which scan is the first to get a correction depends on timing here. [`Report::stamp`] does not.
+    pub fn t_map_odom(&self) -> Option<Pose3> {
+        *self.t_map_odom.lock().unwrap()
+    }
+
+    /// Only for a localization: what became of the oldest submap or click that was not taken yet.
+    pub fn take_report(&self) -> Option<Report> {
+        self.reports.lock().unwrap().pop_front()
     }
 }
 

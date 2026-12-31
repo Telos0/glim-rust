@@ -14,9 +14,13 @@ use std::path::Path;
 
 use glim_config::GlobalConfig;
 use glim_lie::Pose3;
-use glim_pipeline::{Execution, Failure, Finished, LiveMap, LiveScan, Pipeline, panic_message};
+use glim_pipeline::{
+    AutomaticStart, ClickRefusal, Decision, Execution, Failure, Finished,
+    GlobalInitializationFailure, Guess, LiveMap, LiveScan, LocalizationState, Pipeline,
+    RelocalizationFailure, Report, SubmapRefusal, panic_message,
+};
 use glim_preprocess::{PointCloud2, PointField, Stamp};
-use nalgebra::{Rotation3, UnitQuaternion, Vector3};
+use nalgebra::{Quaternion, Rotation3, UnitQuaternion, Vector3};
 use serde_json::Value;
 
 pub const GLIM_OK: i32 = 0;
@@ -37,7 +41,51 @@ pub const GLIM_ERROR_SAVE: i32 = -5;
 /// A bug in glim-rust, or a configuration parameter of a wrong type. `glim_save` can still work.
 pub const GLIM_ERROR_PANIC: i32 = -6;
 
-/// A running SLAM.
+/// `GlimReport::subject`: a part of the way, some seconds long. It is compared with the map, to correct the drift.
+pub const GLIM_REPORT_SUBMAP: i32 = 0;
+/// `GlimReport::subject`: a call of `glim_relocalize`
+pub const GLIM_REPORT_CLICK: i32 = 1;
+/// `GlimReport::subject`: an attempt of the automatic start
+pub const GLIM_REPORT_START: i32 = 2;
+
+/// `GlimReport::decision`: there is a new pose in the map. All other decisions change nothing.
+pub const GLIM_DECISION_ACCEPTED: i32 = 0;
+/// Submap: nobody knows yet where to look for it.
+pub const GLIM_DECISION_NOT_LOCATED: i32 = 1;
+/// Nothing in the map fits, or for a click, nothing around it.
+pub const GLIM_DECISION_NO_CANDIDATE: i32 = 2;
+/// The best place does not fit well enough.
+pub const GLIM_DECISION_LOW_OVERLAP: i32 = 3;
+/// Submap: it fits, but too far from where the robot has to be.
+pub const GLIM_DECISION_PULL_TOO_FAR: i32 = 4;
+/// Submap: it is older than the last one.
+pub const GLIM_DECISION_OLD: i32 = 5;
+/// Click: the odometry has no pose yet. It may still initialize, or there is no data.
+pub const GLIM_DECISION_NO_ODOMETRY: i32 = 6;
+/// Click: there was another one before the search began. That one gets a report, too.
+pub const GLIM_DECISION_REPLACED: i32 = 7;
+/// Click or start: there are too few points, or no floor in them.
+pub const GLIM_DECISION_NO_POINTS: i32 = 8;
+/// Click: the mapping did not come near it, or not on the given floor.
+pub const GLIM_DECISION_OUTSIDE_MAP: i32 = 9;
+/// Start: not possible in this map, because its floor is not flat, for example.
+pub const GLIM_DECISION_UNSUITABLE_MAP: i32 = 10;
+/// Click: it fits almost equally well at different heights, so the height of the floor has to be given. Start: another
+/// place fits almost as well.
+pub const GLIM_DECISION_AMBIGUOUS: i32 = 11;
+/// Start: the search took too long, or there was a click.
+pub const GLIM_DECISION_STOPPED: i32 = 12;
+
+/// `GlimReport::state`: there is no pose in the map yet.
+pub const GLIM_STATE_NOT_LOCATED: i32 = 0;
+/// The last submap was found in the map.
+pub const GLIM_STATE_TRACKING: i32 = 1;
+/// The last submap was not found. The pose comes from the odometry since then, which is good for a while.
+pub const GLIM_STATE_DEAD_RECKONING: i32 = 2;
+/// The same for a long way. The pose is probably wrong, or the robot is outside of the map. It needs a click.
+pub const GLIM_STATE_LOST: i32 = 3;
+
+/// A running SLAM, or a localization in a finished map.
 pub struct GlimHandle {
     config: GlobalConfig,
     state: State,
@@ -45,6 +93,8 @@ pub struct GlimHandle {
     scan: Option<LiveScan>,
     /// As returned by the last `glim_poll_map`
     map: Option<LiveMap>,
+    /// As returned by the last `glim_poll_report`
+    report: Option<Report>,
 }
 
 enum State {
@@ -93,11 +143,52 @@ pub struct GlimScan {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GlimMap {
-    /// Corrects the drift of the odometry. The identity until there is a map.
+    /// Corrects the drift of the odometry. The identity until there is a map. Always the identity in a localization,
+    /// see `glim_t_map_odom`.
     pub t_map_odom: GlimPose,
     pub num_submaps: usize,
     /// In all submaps together
     pub num_points: usize,
+}
+
+/// When to search the robot in the whole map. That is only possible if the map has a single, flat floor.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlimAutomaticStart {
+    /// From one attempt to the next, in seconds of the scans. At least 1
+    pub interval: f64,
+    /// At least 1
+    pub max_attempts: u32,
+}
+
+/// What a localization has made of a submap, a click or an attempt of the automatic start.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlimReport {
+    /// The latest scan of the odometry, in seconds. NaN if there was none
+    pub stamp: f64,
+    /// `GLIM_REPORT_...`
+    pub subject: i32,
+    /// `GLIM_DECISION_...`
+    pub decision: i32,
+    /// `GLIM_STATE_...`, after the decision
+    pub state: i32,
+    /// The submap of the map that it was compared with, -1 if there is none
+    pub target: i32,
+    /// The fraction of the points that fit to the map, 0 to 1. NaN if nothing was compared
+    pub overlap: f64,
+    /// How far the pose has moved, from the prediction or from the click, in m. NaN if nothing was compared.
+    /// The height counts, too, which is often 0 in a click
+    pub pull: f64,
+    /// Way and time since the last submap that was found, in m and s. NaN except in the states dead reckoning and lost
+    pub distance: f64,
+    pub time: f64,
+    /// Whether `t_map_odom` is known
+    pub has_t_map_odom: bool,
+    /// The identity if it is not known
+    pub t_map_odom: GlimPose,
+    /// How long it took, in seconds
+    pub duration: f64,
 }
 
 /// Describes one value of each point, for example `x`.
@@ -138,23 +229,38 @@ pub unsafe extern "C" fn glim_create(
     config_dir: *const c_char,
     handle: *mut *mut GlimHandle,
 ) -> i32 {
-    guard(|| {
-        let handle = unsafe { mutable(handle) }?;
-        *handle = std::ptr::null_mut();
-        let directory = unsafe { text(config_dir) }?;
-        let open = || {
-            let config = GlobalConfig::open(Path::new(directory))?;
-            let pipeline = Pipeline::open(&config, Execution::Live)?;
-            Ok(GlimHandle {
-                config,
-                state: State::Running(Box::new(pipeline)),
-                scan: None,
-                map: None,
-            })
-        };
-        let opened = open().map_err(|error| (GLIM_ERROR_CONFIG, error))?;
-        *handle = Box::into_raw(Box::new(opened));
-        Ok(GLIM_OK)
+    guard(|| unsafe {
+        create(config_dir, handle, |config| {
+            Pipeline::open(config, Execution::Live)
+        })
+    })
+}
+
+/// Like `glim_create`, but finds and follows the robot in a finished map instead of making one. `map_dir` is the directory
+/// of a map, from `glim_save` or from GLIM. The robot is found with `glim_relocalize`, or with the automatic start if
+/// `automatic_start` is not null.
+///
+/// All other functions work as in a SLAM, with these differences:
+/// - `glim_poll_odometry` has the poses in the odometry frame. The pose in the map is `glim_t_map_odom` times `t_odom_imu`.
+/// - `glim_poll_map` gives the map once, to draw it.
+/// - There is nothing to save, so `glim_save` returns `GLIM_ERROR_SAVE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glim_create_localization(
+    config_dir: *const c_char,
+    map_dir: *const c_char,
+    automatic_start: *const GlimAutomaticStart,
+    handle: *mut *mut GlimHandle,
+) -> i32 {
+    guard(|| unsafe {
+        *mutable(handle)? = std::ptr::null_mut();
+        let map = Path::new(text(map_dir)?);
+        let start = automatic_start.as_ref().map(|start| AutomaticStart {
+            interval: start.interval,
+            max_attempts: start.max_attempts as usize,
+        });
+        create(config_dir, handle, |config| {
+            Pipeline::open_localization(config, map, start, Execution::Live)
+        })
     })
 }
 
@@ -203,11 +309,7 @@ pub unsafe extern "C" fn glim_parameter(
             Some(Value::String(text)) => text,
             Some(other) => other.to_string(),
         };
-        let text = CString::new(text).map_err(|e| (GLIM_ERROR_CONFIG, e.to_string()))?;
-        let bytes = text.as_bytes_with_nul();
-        check_capacity(buffer_size, bytes.len())?;
-        unsafe { copy_to(buffer, bytes.iter().map(|&byte| byte as c_char)) }?;
-        Ok(GLIM_OK)
+        unsafe { copy_text(text, buffer, buffer_size) }
     })
 }
 
@@ -394,6 +496,95 @@ pub unsafe extern "C" fn glim_map_points(
     })
 }
 
+/// Only for a localization. Searches the robot around a guess, such as a click of the user. The result comes later, as a
+/// report. There is one for every click.
+///
+/// `t_map_lidar` is the pose of the LiDAR in the map. It may be off by 2 m and 45 degrees. Roll, pitch and the height do
+/// not matter. `floor_height` is the height of the floor in the map there, in m. It is only needed if several storeys look
+/// the same (`GLIM_DECISION_AMBIGUOUS`), and may be null.
+///
+/// `GLIM_ERROR_ARGUMENT` if a number is not finite, or the quaternion is zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glim_relocalize(
+    handle: *mut GlimHandle,
+    t_map_lidar: *const GlimPose,
+    floor_height: *const f64,
+) -> i32 {
+    guard(|| {
+        let handle = unsafe { mutable(handle) }?;
+        let guess = Guess {
+            t_map_lidar: to_pose(unsafe { shared(t_map_lidar) }?)?,
+            floor_height: unsafe { floor_height.as_ref() }.copied(),
+        };
+        if guess.floor_height.is_some_and(|height| !height.is_finite()) {
+            return Err((GLIM_ERROR_ARGUMENT, "the floor height is not finite".into()));
+        }
+        let pipeline = handle.pipeline()?;
+        let result = pipeline.relocalize(guess);
+        result.map_err(|error| match pipeline.has_stopped() {
+            true => (GLIM_ERROR_STOPPED, error),
+            false => (GLIM_ERROR_ARGUMENT, error),
+        })?;
+        Ok(GLIM_OK)
+    })
+}
+
+/// Only for a localization: its newest correction. `t_map_odom` times the newest `t_odom_imu` is where the robot is.
+/// `GLIM_NOTHING` as long as it was not found, or after `glim_save`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glim_t_map_odom(
+    handle: *const GlimHandle,
+    t_map_odom: *mut GlimPose,
+) -> i32 {
+    guard(|| {
+        let handle = unsafe { shared(handle) }?;
+        let out = unsafe { mutable(t_map_odom) }?;
+        let State::Running(pipeline) = &handle.state else {
+            return Ok(GLIM_NOTHING);
+        };
+        let Some(pose) = pipeline.live().and_then(|live| live.t_map_odom()) else {
+            return Ok(GLIM_NOTHING);
+        };
+        *out = (&pose).into();
+        Ok(GLIM_OK)
+    })
+}
+
+/// Only for a localization. Takes the oldest report that was not taken yet. `GLIM_NOTHING` if there is none, or after
+/// `glim_save`. `GLIM_ERROR_STOPPED` if the processing has ended because of an error, also if no more data comes in.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glim_poll_report(handle: *mut GlimHandle, report: *mut GlimReport) -> i32 {
+    guard(|| {
+        let handle = unsafe { mutable(handle) }?;
+        let out = unsafe { mutable(report) }?;
+        let State::Running(pipeline) = &mut handle.state else {
+            return Ok(GLIM_NOTHING);
+        };
+        let Some(report) = pipeline.live().and_then(|live| live.take_report()) else {
+            pipeline.check().map_err(|e| (GLIM_ERROR_STOPPED, e))?;
+            return Ok(GLIM_NOTHING);
+        };
+        *out = (&report).into();
+        handle.report = Some(report);
+        Ok(GLIM_OK)
+    })
+}
+
+/// Writes the last report of `glim_poll_report` in words to `buffer`, one line with a zero at the end. 256 bytes are enough.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glim_report_text(
+    handle: *const GlimHandle,
+    buffer: *mut c_char,
+    buffer_size: usize,
+) -> i32 {
+    guard(|| {
+        let Some(report) = &unsafe { shared(handle) }?.report else {
+            return Ok(GLIM_NOTHING);
+        };
+        unsafe { copy_text(report.to_string(), buffer, buffer_size) }
+    })
+}
+
 /// Processes what was inserted so far, improves the map a last time and writes it to a directory. This can take
 /// long. Afterwards no more data can be inserted, but the function can be called again, for example with another
 /// directory.
@@ -448,6 +639,30 @@ fn guard(body: impl FnOnce() -> Result<i32, Error>) -> i32 {
     })
 }
 
+unsafe fn create(
+    config_dir: *const c_char,
+    handle: *mut *mut GlimHandle,
+    open: impl FnOnce(&GlobalConfig) -> Result<Pipeline, String>,
+) -> Result<i32, Error> {
+    let handle = unsafe { mutable(handle) }?;
+    *handle = std::ptr::null_mut();
+    let directory = unsafe { text(config_dir) }?;
+    let open = || {
+        let config = GlobalConfig::open(Path::new(directory))?;
+        let pipeline = open(&config)?;
+        Ok(GlimHandle {
+            config,
+            state: State::Running(Box::new(pipeline)),
+            scan: None,
+            map: None,
+            report: None,
+        })
+    };
+    let opened = open().map_err(|error| (GLIM_ERROR_CONFIG, error))?;
+    *handle = Box::into_raw(Box::new(opened));
+    Ok(GLIM_OK)
+}
+
 impl GlimHandle {
     fn pipeline(&mut self) -> Result<&mut Pipeline, Error> {
         match &mut self.state {
@@ -500,6 +715,98 @@ impl From<&Pose3> for GlimPose {
     }
 }
 
+fn to_pose(pose: &GlimPose) -> Result<Pose3, Error> {
+    let [x, y, z, w] = pose.orientation;
+    let rotation = UnitQuaternion::try_new(Quaternion::new(w, x, y, z), 1e-6)
+        .filter(|rotation| rotation.coords.iter().all(|v| v.is_finite()));
+    match rotation {
+        Some(rotation) if pose.position.iter().all(|v| v.is_finite()) => Ok(Pose3::new(
+            rotation.to_rotation_matrix().into_inner(),
+            pose.position.into(),
+        )),
+        _ => Err((GLIM_ERROR_ARGUMENT, "this is not a pose".into())),
+    }
+}
+
+impl From<&Report> for GlimReport {
+    fn from(report: &Report) -> Self {
+        let (subject, decision) = decision(&report.decision);
+        let (state, way) = match report.state {
+            LocalizationState::NotLocated => (GLIM_STATE_NOT_LOCATED, None),
+            LocalizationState::Tracking => (GLIM_STATE_TRACKING, None),
+            LocalizationState::DeadReckoning { distance, time } => {
+                (GLIM_STATE_DEAD_RECKONING, Some((distance, time)))
+            }
+            LocalizationState::Lost { distance, time } => (GLIM_STATE_LOST, Some((distance, time))),
+        };
+        let (distance, time) = way.unwrap_or((f64::NAN, f64::NAN));
+        Self {
+            stamp: report.stamp.unwrap_or(f64::NAN),
+            subject,
+            decision,
+            state,
+            target: report.target.map_or(-1, |id| id as i32),
+            overlap: report.overlap.unwrap_or(f64::NAN),
+            pull: report.pull.unwrap_or(f64::NAN),
+            distance,
+            time,
+            has_t_map_odom: report.t_map_odom.is_some(),
+            t_map_odom: (&report.t_map_odom.unwrap_or(Pose3::identity())).into(),
+            duration: report.duration.as_secs_f64(),
+        }
+    }
+}
+
+/// `GLIM_REPORT_...` and `GLIM_DECISION_...`
+fn decision(decision: &Decision) -> (i32, i32) {
+    use GlobalInitializationFailure as Start;
+    match decision {
+        Decision::NotLocated => (GLIM_REPORT_SUBMAP, GLIM_DECISION_NOT_LOCATED),
+        Decision::Submap(result) => {
+            let decision = match result {
+                Ok(()) => GLIM_DECISION_ACCEPTED,
+                Err(SubmapRefusal::NoCandidate) => GLIM_DECISION_NO_CANDIDATE,
+                Err(SubmapRefusal::OverlapTooLow) => GLIM_DECISION_LOW_OVERLAP,
+                Err(SubmapRefusal::PullTooFar) => GLIM_DECISION_PULL_TOO_FAR,
+                Err(SubmapRefusal::Old) => GLIM_DECISION_OLD,
+            };
+            (GLIM_REPORT_SUBMAP, decision)
+        }
+        Decision::Click(result) => {
+            let decision = match result {
+                Ok(()) => GLIM_DECISION_ACCEPTED,
+                Err(ClickRefusal::NoOdometry) => GLIM_DECISION_NO_ODOMETRY,
+                Err(ClickRefusal::Replaced) => GLIM_DECISION_REPLACED,
+                Err(ClickRefusal::NoPoints) => GLIM_DECISION_NO_POINTS,
+                Err(ClickRefusal::Search(failure)) => match failure {
+                    RelocalizationFailure::NoSubmapNearby => GLIM_DECISION_OUTSIDE_MAP,
+                    RelocalizationFailure::NoCandidate => GLIM_DECISION_NO_CANDIDATE,
+                    RelocalizationFailure::LowOverlap => GLIM_DECISION_LOW_OVERLAP,
+                    RelocalizationFailure::AmbiguousHeight => GLIM_DECISION_AMBIGUOUS,
+                },
+            };
+            (GLIM_REPORT_CLICK, decision)
+        }
+        Decision::Start(result) => {
+            let decision = match result {
+                Ok(()) => GLIM_DECISION_ACCEPTED,
+                Err(Start::NoQueryFloor | Start::TooFewPoints) => GLIM_DECISION_NO_POINTS,
+                Err(
+                    Start::NoMapFloor { .. }
+                    | Start::SeveralFloors { .. }
+                    | Start::TiltedMap { .. }
+                    | Start::BadGrid,
+                ) => GLIM_DECISION_UNSUITABLE_MAP,
+                Err(Start::Stopped(_)) => GLIM_DECISION_STOPPED,
+                Err(Start::NoCandidate) => GLIM_DECISION_NO_CANDIDATE,
+                Err(Start::LowOverlap) => GLIM_DECISION_LOW_OVERLAP,
+                Err(Start::Ambiguous) => GLIM_DECISION_AMBIGUOUS,
+            };
+            (GLIM_REPORT_START, decision)
+        }
+    }
+}
+
 fn null() -> Error {
     (GLIM_ERROR_ARGUMENT, "an argument is null".into())
 }
@@ -538,6 +845,15 @@ unsafe fn copy_to<T>(out: *mut T, values: impl Iterator<Item = T>) -> Result<(),
         unsafe { out.add(i).write(value) };
     }
     Ok(())
+}
+
+/// With a zero at the end.
+unsafe fn copy_text(text: String, buffer: *mut c_char, buffer_size: usize) -> Result<i32, Error> {
+    let text = CString::new(text).map_err(|e| (GLIM_ERROR_CONFIG, e.to_string()))?;
+    let bytes = text.as_bytes_with_nul();
+    check_capacity(buffer_size, bytes.len())?;
+    unsafe { copy_to(buffer, bytes.iter().map(|&byte| byte as c_char)) }?;
+    Ok(GLIM_OK)
 }
 
 unsafe fn copy_points(

@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use glim_points::{
     GaussianVoxelMap, Linearization, Rng, VgicpFactor, estimate_covariances, find_neighbors,
-    overlap, randomgrid_sampling,
+    overlap, overlap_union, randomgrid_sampling,
 };
 use nalgebra::{
     IsometryMatrix3, Matrix3, Rotation3, SMatrix, SVector, Translation3, Vector3, Vector6,
@@ -173,4 +173,24 @@ fn results_do_not_depend_on_the_number_of_threads() {
             "{num_threads} threads"
         );
     }
+}
+
+/// A point counts once, no matter how many targets it is in.
+#[test]
+fn overlap_with_several_targets() {
+    let shift = |x| IsometryMatrix3::translation(x, 0.0, 0.0);
+    // The first three of the points and the last two, in frames that are shifted by 10 m and -10 m
+    let map = |points: &[Vector3<f64>]| {
+        let mut map = GaussianVoxelMap::new(1.0);
+        map.insert(points, &vec![Matrix3::identity(); points.len()]);
+        map
+    };
+    let point = |x| Vector3::new(x, 0.5, 0.5);
+    let a = map(&[0.5, 1.5, 2.5].map(|x| point(x + 10.0)));
+    let b = map(&[2.5, 3.5].map(|x| point(x - 10.0)));
+    let points = [0.5, 1.5, 2.5, 3.5, 4.5].map(point);
+    assert_eq!(overlap(&a, &points, &shift(10.0)), 0.6);
+    assert_eq!(overlap(&b, &points, &shift(-10.0)), 0.4);
+    let both = [(&a, shift(10.0)), (&b, shift(-10.0))];
+    assert_eq!(overlap_union(&both, &points), 0.8);
 }

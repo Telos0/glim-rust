@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::*;
-use glim_gpu::{Gpu, GpuPointCloud, GpuVgicpFactor, GpuVoxelMap, overlap};
+use glim_gpu::{Gpu, GpuPointCloud, GpuVgicpFactor, GpuVoxelMap, overlap, overlaps};
 use glim_graph::{Factor, GaussianFactor, Values, linearize};
 use glim_lie::Pose3;
 use glim_points::{GaussianVoxelMap, VgicpFactor};
@@ -224,6 +224,34 @@ fn factors_in_several_blocks_of_memory() {
         *factor = GpuVgicpFactor::binary(keys[0], keys[1], target, clouds[case.source].clone());
     }
     assert_eq!(linearize_batch(&mut factors, &values), expected);
+}
+
+/// Many poses in one launch, in several, and none: exactly the same as one call for each.
+#[test]
+fn overlaps_at_many_poses() {
+    let frames = GpuFrames::new();
+    let poses = |n: usize| {
+        let pose = |i: usize| {
+            let i = i as f64;
+            let turn = Pose3::exp(&Vector6::new(0.01, -0.02, 0.2 * i, 0.0, 0.0, 0.0));
+            // Up to 200 m away, where nothing overlaps
+            Pose3::new(turn.rotation, Vector3::new(i, i.sin(), 0.1 * i.cos()))
+        };
+        (0..n).map(pose).collect::<Vec<_>>()
+    };
+    let gpu = &frames.gpu;
+    let point = GpuPointCloud::new(gpu, &FRAMES[1].points[..1], &FRAMES[1].covs[..1], None);
+    let clouds = [&*frames.clouds[1], &*frames.clouds[3], &point];
+    for (cloud, resolution) in clouds.into_iter().zip([0.5, 1.0, 1.0]) {
+        let map = &**frames.map(0, resolution);
+        let one_by_one = poses(200);
+        let one_by_one = one_by_one.iter().map(|t| overlap(&[(map, *t)], cloud));
+        let one_by_one: Vec<f64> = one_by_one.collect();
+        assert!(one_by_one.contains(&0.0) && one_by_one[0] > 0.0);
+        for n in [0, 1, 63, 64, 65, 128, 200] {
+            assert_eq!(overlaps(map, cloud, &poses(n)), one_by_one[..n]);
+        }
+    }
 }
 
 /// The points of a voxel are added in a random order.

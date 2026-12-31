@@ -3,6 +3,7 @@
 //! First it has to find out which way is up and how fast the sensor moves:
 //! - [`NaiveInitialization`] assumes that the sensor stands still.
 //! - [`RobustInitialization`] also works while it moves, and is GLIM's default.
+//! - [`LooseInitialization`] is what older versions of GLIM had instead.
 //!
 //! Then the odometry takes over:
 //! - [`ImuOdometry`] is everything that has to do with the IMU: prediction, deskewing, and the smoother that
@@ -22,6 +23,7 @@ mod ct_odometry;
 mod frame;
 mod gicp_factor;
 mod imu_odometry;
+mod loose_initialization;
 mod naive_initialization;
 mod robust_initialization;
 
@@ -37,6 +39,7 @@ pub use gicp_factor::GicpFactor;
 pub use imu_odometry::{
     ImuOdometry, OdometryUpdate, ScanMatching, bias_key, pose_key, velocity_key,
 };
+pub use loose_initialization::LooseInitialization;
 pub use naive_initialization::NaiveInitialization;
 pub use robust_initialization::{LinearSolution, RobustInitialization};
 

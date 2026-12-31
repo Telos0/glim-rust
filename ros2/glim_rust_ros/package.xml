@@ -3,17 +3,20 @@
 <package format="3">
   <name>glim_rust_ros</name>
   <version>0.1.0</version>
-  <description>ROS2 node of glim-rust, LiDAR-inertial SLAM</description>
+  <description>ROS2 node of glim-rust, LiDAR-inertial SLAM and localization</description>
   <maintainer email="44690863+Telos0@users.noreply.github.com">Telos0</maintainer>
   <license>MIT</license>
 
   <!-- Also needed: cargo, from https://rustup.rs -->
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
 

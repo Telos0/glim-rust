@@ -31,7 +31,7 @@
 
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::{FromStr, SplitAsciiWhitespace};
 use std::sync::Arc;
 
@@ -89,7 +89,7 @@ impl<M: CloudMatching> GlobalMapping<M> {
     /// The next submap has to come from the same run of the odometry, since its pose is relative to the last
     /// one. The IMU data since the end of the last submap has to be inserted again.
     pub fn load(params: GlobalMappingParams, matching: M, directory: &Path) -> Result<Self> {
-        let text = fs::read_to_string(directory.join(STATE_FILE))?;
+        let text = read_text(&directory.join(STATE_FILE))?;
         let mut state = State::default();
         let mut lines = text.lines().enumerate();
         if lines.next().is_none_or(|(_, header)| header != HEADER) {
@@ -378,17 +378,77 @@ impl Words<'_> {
     }
 }
 
-/// All points of a saved map, in the world frame. Reads the maps of both global mappings, and also those of the
-/// C++ GLIM. The poses have six digits in these files.
+/// A submap as the files of a map have it, see [`read_submaps`].
+#[derive(Debug, Clone)]
+pub struct SavedSubMap {
+    pub id: usize,
+    pub t_world_origin: Pose3,
+    /// Where the origin was in the odometry, before the global mapping corrected it.
+    pub t_odom_origin: Pose3,
+    /// Pose of the first frame.
+    pub t_origin_endpoint_l: Pose3,
+    /// Pose of the last frame.
+    pub t_origin_endpoint_r: Pose3,
+    /// Times of the first and the last frame, s.
+    pub stamps: [f64; 2],
+    /// Positions of the IMU at all frames, in the frame of the origin.
+    pub trajectory: Vec<Vector3<f64>>,
+    /// The points in the frame of the origin, without normals.
+    pub cloud: CompactCloud,
+}
+
+/// The submaps of a saved map, without what a mapping needs to go on. Reads the maps of both global mappings, and
+/// also those of the C++ GLIM.
+///
+/// The poses have six digits in these files, so the rotations are only orthonormal to about 1e-6.
+pub fn read_submaps(map: &Path) -> Result<Vec<SavedSubMap>> {
+    let file = map.join("graph.txt");
+    let graph = read_text(&file)?;
+    let num_submaps = graph.lines().find_map(|l| l.strip_prefix("num_submaps:"));
+    let num_submaps: Option<usize> = num_submaps.and_then(|n| n.trim().parse().ok());
+    let num_submaps = num_submaps.ok_or_else(|| invalid(&file, "no num_submaps"))?;
+    let directories = (0..num_submaps).map(|i| submap_directory(map, i));
+    directories.map(|d| SavedSubMap::read(&d)).collect()
+}
+
+impl SavedSubMap {
+    fn read(directory: &Path) -> Result<Self> {
+        let data = SubMapData::read(directory)?;
+        let numbers = |name| data.text.lines().filter_map(move |l| l.strip_prefix(name));
+        let id = numbers("id:").next().and_then(|id| id.trim().parse().ok());
+        let mut stamps = numbers("stamp:").map(|stamp| stamp.trim().parse().ok());
+        let first = stamps.next().flatten();
+        // A submap can have a single frame.
+        let last = stamps.next_back().unwrap_or(first);
+        let t_origin_endpoint_l = data.pose("T_origin_endpoint_L:")?;
+        let t_lidar_imu = data.pose("T_lidar_imu:")?;
+        let t_odom_imus = data.poses("T_odom_lidar:")?;
+        let t_odom_imus = t_odom_imus.iter().map(|pose| pose.compose(&t_lidar_imu));
+        let t_odom_imus: Vec<_> = t_odom_imus.collect();
+        let t_odom_origin = t_odom_imus[0].compose(&t_origin_endpoint_l.inverse());
+        let positions = t_odom_imus.iter().map(|pose| pose.translation);
+        Ok(Self {
+            id: id.ok_or_else(|| invalid(&data.file, "no id"))?,
+            t_world_origin: data.pose("T_world_origin:")?,
+            t_odom_origin,
+            t_origin_endpoint_l,
+            t_origin_endpoint_r: data.pose("T_origin_endpoint_R:")?,
+            stamps: match (first, last) {
+                (Some(first), Some(last)) => [first, last],
+                _ => return Err(invalid(&data.file, "no frames with a stamp")),
+            },
+            trajectory: positions.map(|p| t_odom_origin.transform_to(&p)).collect(),
+            cloud: load_points_and_covs(directory)?,
+        })
+    }
+}
+
+/// All points of a saved map, in the world frame. Reads the same maps as [`read_submaps`].
 pub fn read_points(map: &Path) -> Result<Vec<Vector3<f64>>> {
     let mut points = Vec::new();
     let directories = (0..).map(|i| submap_directory(map, i));
     for directory in directories.take_while(|directory| directory.exists()) {
-        let file = directory.join("data.txt");
-        let t_world_origin = read_origin(&fs::read_to_string(&file)?).ok_or_else(|| {
-            let message = format!("{}: no T_world_origin", file.display());
-            Error::new(ErrorKind::InvalidData, message)
-        })?;
+        let t_world_origin = SubMapData::read(&directory)?.pose("T_world_origin:")?;
         let cloud = load_vectors(&directory.join("points_compact.bin"))?;
         points.extend(
             cloud
@@ -403,33 +463,101 @@ pub fn read_points(map: &Path) -> Result<Vec<Vector3<f64>>> {
     Ok(points)
 }
 
-fn read_origin(data: &str) -> Option<Pose3> {
-    let (_, matrix) = data.split_once("T_world_origin:")?;
-    let numbers = matrix.split_whitespace().take(16);
-    let numbers: Vec<f64> = numbers
-        .map(|number| number.parse().ok())
-        .collect::<Option<_>>()?;
+/// The content of `data.txt`.
+struct SubMapData {
+    file: PathBuf,
+    text: String,
+}
+
+impl SubMapData {
+    fn read(directory: &Path) -> Result<Self> {
+        let file = directory.join("data.txt");
+        let text = read_text(&file)?;
+        Ok(Self { file, text })
+    }
+
+    /// The first matrix after `name`.
+    fn pose(&self, name: &str) -> Result<Pose3> {
+        let rest = self.text.split_once(name).map(|(_, rest)| rest);
+        rest.and_then(read_matrix).ok_or_else(|| self.no_pose(name))
+    }
+
+    /// Every matrix after `name`, at least one.
+    fn poses(&self, name: &str) -> Result<Vec<Pose3>> {
+        let matrices = self.text.split(name).skip(1).map(read_matrix);
+        let poses: Option<Vec<_>> = matrices.collect();
+        poses
+            .filter(|poses| !poses.is_empty())
+            .ok_or_else(|| self.no_pose(name))
+    }
+
+    fn no_pose(&self, name: &str) -> Error {
+        invalid(&self.file, &format!("no pose after {name}"))
+    }
+}
+
+/// The 4 x 4 matrix at the beginning of a text.
+fn read_matrix(text: &str) -> Option<Pose3> {
+    let words = text.split_whitespace().take(16);
+    let numbers = words.map(|w| w.parse().ok().filter(|x: &f64| x.is_finite()));
+    let numbers: Vec<f64> = numbers.collect::<Option<_>>()?;
     (numbers.len() == 16).then(|| Pose3::from_matrix(&Matrix4::from_row_slice(&numbers)))
 }
 
-fn load_floats(file: &Path) -> Result<Vec<f32>> {
-    let bytes = fs::read(file)?;
-    let numbers = bytes.as_chunks().0.iter();
-    Ok(numbers.map(|&b| f32::from_le_bytes(b)).collect())
+fn invalid(file: &Path, message: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        format!("{}: {message}", file.display()),
+    )
+}
+
+/// The error of a missing file does not say which one it is.
+fn with_name<T>(file: &Path, result: Result<T>) -> Result<T> {
+    result.map_err(|e| Error::new(e.kind(), format!("{}: {e}", file.display())))
+}
+
+fn read_text(file: &Path) -> Result<String> {
+    with_name(file, fs::read_to_string(file))
+}
+
+/// Points with `N` values each, as little endian `f32`.
+fn load_floats<const N: usize>(file: &Path) -> Result<Vec<[f32; N]>> {
+    let bytes = with_name(file, fs::read(file))?;
+    let (values, incomplete) = bytes.as_chunks::<4>().0.as_chunks::<N>();
+    if !incomplete.is_empty() || bytes.len() % 4 != 0 {
+        return Err(invalid(file, "ends in the middle of a point"));
+    }
+    Ok(values.iter().map(|v| v.map(f32::from_le_bytes)).collect())
 }
 
 fn load_vectors(file: &Path) -> Result<Vec<Vector3<f32>>> {
-    let numbers = load_floats(file)?;
-    let vectors = numbers.as_chunks::<3>().0.iter();
-    Ok(vectors.map(|&v| v.into()).collect())
+    let vectors = load_floats::<3>(file)?;
+    Ok(vectors.into_iter().map(|v| v.into()).collect())
 }
 
-/// Reads the files that [`SubMap::save`] has written.
-fn load_cloud(directory: &Path) -> Result<CompactCloud> {
-    let covs = load_floats(&directory.join("covs_compact.bin"))?;
+/// Reads what [`SubMap::save`] has written, except for the normals.
+fn load_points_and_covs(directory: &Path) -> Result<CompactCloud> {
+    let points = load_vectors(&directory.join("points_compact.bin"))?;
+    let file = directory.join("covs_compact.bin");
+    let covs = load_floats(&file)?;
+    if covs.len() != points.len() {
+        let (covs, points) = (covs.len(), points.len());
+        return Err(invalid(
+            &file,
+            &format!("{covs} covariances for {points} points"),
+        ));
+    }
     Ok(CompactCloud {
-        points: Arc::new(load_vectors(&directory.join("points_compact.bin"))?),
+        points: Arc::new(points),
+        normals: Arc::default(),
+        covs: Arc::new(covs),
+    })
+}
+
+/// Reads the points that [`SubMap::save`] has written.
+fn load_cloud(directory: &Path) -> Result<CompactCloud> {
+    Ok(CompactCloud {
         normals: Arc::new(load_vectors(&directory.join("normals_compact.bin"))?),
-        covs: Arc::new(covs.as_chunks().0.to_vec()),
+        ..load_points_and_covs(directory)?
     })
 }

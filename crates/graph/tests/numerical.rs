@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use common::relative_error;
 use glim_graph::factors::{
-    Between, LinearContainer, LinearDamping, PoseTranslationPrior, Prior, RotateVector3,
+    Attitude, Between, LinearContainer, LinearDamping, PoseTranslationPrior, Prior, RotateVector3,
 };
 use glim_graph::{
     BlockColumns, Factor, FactorGraph, GaussianFactor, GaussianFactorGraph, HessianFactor,
@@ -15,7 +15,7 @@ use glim_graph::{
     VectorValues, colamd, colamd_constrained, eliminate,
 };
 use glim_lie::Pose3;
-use nalgebra::{DMatrix, DVector, Matrix6, Vector3, Vector6};
+use nalgebra::{DMatrix, DVector, Matrix6, Vector2, Vector3, Vector6};
 
 fn pose(elements: [f64; 6]) -> Pose3 {
     Pose3::exp(&Vector6::from(elements))
@@ -76,7 +76,16 @@ fn factor_gradients() {
     let noise3 = || NoiseModel::diagonal_sigmas(Vector3::new(0.5, 1.0, 2.0).as_view());
     let noise6 = || NoiseModel::isotropic_sigma(6, 0.5);
     let bias = Variable::Bias(Vector6::repeat(0.3));
-    let factors: [(&str, Box<dyn Factor>); 7] = [
+    let factors: [(&str, Box<dyn Factor>); 8] = [
+        (
+            "Attitude",
+            Box::new(Attitude::new(
+                0,
+                z,
+                Vector3::new(1.0, 0.2, -0.5),
+                NoiseModel::diagonal_sigmas(Vector2::new(0.5, 2.0).as_view()),
+            )),
+        ),
         ("Prior Vector3", Box::new(Prior::new(2, z, noise3()))),
         ("Prior Bias", Box::new(Prior::new(4, bias, noise6()))),
         ("Between Vector3", Box::new(Between::new(2, 3, z, noise3()))),
@@ -97,6 +106,39 @@ fn factor_gradients() {
     ];
     for (name, mut factor) in factors {
         check_gradient(name, factor.as_mut(), &values, 1e-8);
+    }
+}
+
+/// The error is the sine of the angle between the two directions, whatever the axis that the basis is made from.
+#[test]
+fn attitude_measures_the_angle() {
+    let directions = [
+        Vector3::new(0.0, 0.0, 1.0),
+        Vector3::new(0.0, -2.0, 0.0),
+        Vector3::new(0.1, 0.5, -0.3),
+        Vector3::new(3.0, 0.2, 1.0),
+        Vector3::new(1.0, 1.0, 1.0),
+    ];
+    let pose = pose([0.5, -0.3, 0.8, 1.0, 2.0, -3.0]);
+    let mut values = Values::new();
+    values.insert(0, pose);
+    for world in directions {
+        let axis = world.cross(&Vector3::new(0.3, -0.4, 0.7)).normalize();
+        for angle in [0.0, 1e-9, 0.03, 1.2, std::f64::consts::PI] {
+            // In the world, turned away from `world` by `angle`
+            let turned = Pose3::exp(&Vector6::from_iterator(
+                (axis * angle).iter().copied().chain([0.0; 3]),
+            ))
+            .rotation
+                * world;
+            let local = pose.rotation.transpose() * turned;
+            let noise = NoiseModel::isotropic_precision(2, 2.0);
+            let error = Attitude::new(0, world, local, noise).error(&values);
+            assert!(
+                (error.sqrt() - angle.sin()).abs() < 1e-15,
+                "{world} {angle}: {error}"
+            );
+        }
     }
 }
 

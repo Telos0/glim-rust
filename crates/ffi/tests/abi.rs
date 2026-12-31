@@ -89,12 +89,15 @@ fn from_c() {
     } else {
         "gcc"
     };
+    // For the LLVM in the modules for the GPU
+    let cxx = cfg!(feature = "gpu").then_some("-lstdc++");
     let program = directory.join("abi");
     run(Command::new(compiler)
         .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(crate_root.join("include"))
         .arg(crate_root.join("tests/abi.c"))
         .arg(static_library())
+        .args(cxx)
         .args(["-lm", "-lpthread", "-ldl", "-o"])
         .arg(&program));
 
@@ -141,4 +144,140 @@ fn static_library() -> PathBuf {
     let mut texts = messages.split('"');
     let path = texts.find(|text| text.ends_with("libglim_ffi.a"));
     path.expect("cargo names the files it makes").into()
+}
+
+/// Every decision has a number of its own per subject, as the header promises.
+#[test]
+fn decisions() {
+    use glim_pipeline::{
+        ClickRefusal, Decision, GlobalInitializationFailure as Start, LocalizationState,
+        RelocalizationFailure as Search, Report, SubmapRefusal as Submap,
+    };
+    let report = |decision, state| {
+        GlimReport::from(&Report {
+            stamp: Some(1.0),
+            decision,
+            target: Some(3),
+            overlap: Some(0.5),
+            pull: None,
+            state,
+            t_map_odom: None,
+            duration: Default::default(),
+        })
+    };
+    for (decision, subject, expected) in [
+        (
+            Decision::NotLocated,
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_NOT_LOCATED,
+        ),
+        (
+            Decision::Submap(Ok(())),
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_ACCEPTED,
+        ),
+        (
+            Decision::Submap(Err(Submap::NoCandidate)),
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_NO_CANDIDATE,
+        ),
+        (
+            Decision::Submap(Err(Submap::OverlapTooLow)),
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_LOW_OVERLAP,
+        ),
+        (
+            Decision::Submap(Err(Submap::PullTooFar)),
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_PULL_TOO_FAR,
+        ),
+        (
+            Decision::Submap(Err(Submap::Old)),
+            GLIM_REPORT_SUBMAP,
+            GLIM_DECISION_OLD,
+        ),
+        (
+            Decision::Click(Ok(())),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_ACCEPTED,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::NoOdometry)),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_NO_ODOMETRY,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::Replaced)),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_REPLACED,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::NoPoints)),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_NO_POINTS,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::Search(Search::NoSubmapNearby))),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_OUTSIDE_MAP,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::Search(Search::NoCandidate))),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_NO_CANDIDATE,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::Search(Search::LowOverlap))),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_LOW_OVERLAP,
+        ),
+        (
+            Decision::Click(Err(ClickRefusal::Search(Search::AmbiguousHeight))),
+            GLIM_REPORT_CLICK,
+            GLIM_DECISION_AMBIGUOUS,
+        ),
+        (
+            Decision::Start(Ok(())),
+            GLIM_REPORT_START,
+            GLIM_DECISION_ACCEPTED,
+        ),
+        (
+            Decision::Start(Err(Start::TooFewPoints)),
+            GLIM_REPORT_START,
+            GLIM_DECISION_NO_POINTS,
+        ),
+        (
+            Decision::Start(Err(Start::SeveralFloors { spread: 1.0 })),
+            GLIM_REPORT_START,
+            GLIM_DECISION_UNSUITABLE_MAP,
+        ),
+        (
+            Decision::Start(Err(Start::Ambiguous)),
+            GLIM_REPORT_START,
+            GLIM_DECISION_AMBIGUOUS,
+        ),
+    ] {
+        let report = report(decision, LocalizationState::Tracking);
+        assert_eq!(
+            (report.subject, report.decision),
+            (subject, expected),
+            "{decision:?}"
+        );
+        assert_eq!((report.stamp, report.target, report.overlap), (1.0, 3, 0.5));
+        assert!(report.pull.is_nan() && report.distance.is_nan() && !report.has_t_map_odom);
+    }
+    let (distance, time) = (40.0, 20.0);
+    for (state, expected) in [
+        (
+            LocalizationState::DeadReckoning { distance, time },
+            GLIM_STATE_DEAD_RECKONING,
+        ),
+        (LocalizationState::Lost { distance, time }, GLIM_STATE_LOST),
+    ] {
+        let report = report(Decision::NotLocated, state);
+        assert_eq!(
+            (report.state, report.distance, report.time),
+            (expected, distance, time)
+        );
+    }
 }

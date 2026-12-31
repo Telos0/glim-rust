@@ -1,8 +1,6 @@
 // Derived from glim (sub_mapping_passthrough.cpp), MIT License.
 // Copyright (c) 2024 koide3
 
-use std::mem;
-
 use glim_config::Config;
 use glim_lie::{Pose3, so3};
 use glim_odometry::EstimationFrame;
@@ -19,6 +17,8 @@ pub struct PassthroughSubMappingParams {
     pub keyframe_rotation: f64,
     /// or this, in metres (`keyframe_update_interval_trans`).
     pub keyframe_distance: f64,
+    /// or older than this, s, see [`SubMappingParams::max_keyframe_age`](crate::SubMappingParams::max_keyframe_age).
+    pub max_keyframe_age: Option<f64>,
     /// A submap is finished as soon as it reaches one of the following three limits.
     pub max_num_keyframes: Option<usize>,
     pub max_num_voxels: Option<usize>,
@@ -45,6 +45,7 @@ impl PassthroughSubMappingParams {
         Self {
             keyframe_rotation: float("keyframe_update_interval_rot", 0.01),
             keyframe_distance: float("keyframe_update_interval_trans", 0.1),
+            max_keyframe_age: config.get("sub_mapping", "keyframe_update_interval_time"),
             max_num_keyframes: limit("max_num_keyframes", 50),
             max_num_voxels: limit("max_num_voxels", 50000),
             max_voxel_growth: Some(float("adaptive_max_num_voxels", 0.5)).filter(|&x| x >= 0.0),
@@ -66,7 +67,8 @@ pub struct PassthroughSubMapping {
     num_submaps: usize,
     /// Since the last submap, without points.
     frames: Vec<EstimationFrame>,
-    t_world_last_keyframe: Option<Pose3>,
+    /// Stamp and `T_world_imu`
+    last_keyframe: Option<(f64, Pose3)>,
     /// The points of the keyframes in the frame of the world.
     grid: PointGrid,
     /// The number of voxels after each keyframe.
@@ -78,7 +80,7 @@ impl PassthroughSubMapping {
         Self {
             num_submaps: 0,
             frames: Vec::new(),
-            t_world_last_keyframe: None,
+            last_keyframe: None,
             grid: PointGrid::new(
                 params.voxel_resolution,
                 params.min_dist_in_voxel,
@@ -93,13 +95,15 @@ impl PassthroughSubMapping {
     pub fn insert_frame(&mut self, frame: &EstimationFrame) -> Option<SubMap> {
         self.frames.push(frame.without_points());
 
-        let is_keyframe = self.t_world_last_keyframe.is_none_or(|last| {
+        let is_keyframe = self.last_keyframe.is_none_or(|(stamp, last)| {
             let motion = last.between(&frame.t_world_imu);
+            let is_older = |age| frame.stamp - stamp > age;
             motion.translation.norm() > self.params.keyframe_distance
                 || so3::log(&motion.rotation).norm() > self.params.keyframe_rotation
+                || self.params.max_keyframe_age.is_some_and(is_older)
         });
         if is_keyframe {
-            self.t_world_last_keyframe = Some(frame.t_world_imu);
+            self.last_keyframe = Some((frame.stamp, frame.t_world_imu));
             let cloud = PointCloud {
                 points: frame.points.clone(),
                 normals: frame.normals.clone(),
@@ -109,12 +113,32 @@ impl PassthroughSubMapping {
             self.num_voxels.push(self.grid.num_voxels());
         }
 
-        self.is_complete().then(|| self.create_submap())
+        if self.is_complete() {
+            self.finish()
+        } else {
+            None
+        }
     }
 
     /// Makes a submap of the frames that are left (`submit_end_of_sequence`).
     pub fn finish(&mut self) -> Option<SubMap> {
+        let submap = self.submap_so_far();
+        self.discard_unfinished();
+        submap
+    }
+
+    /// Makes a submap of the frames so far and keeps them, see
+    /// [`SubMapping::submap_so_far`](crate::SubMapping::submap_so_far).
+    pub fn submap_so_far(&mut self) -> Option<SubMap> {
         (!self.frames.is_empty()).then(|| self.create_submap())
+    }
+
+    /// Forgets the frames of the unfinished submap.
+    pub fn discard_unfinished(&mut self) {
+        self.frames.clear();
+        self.grid.clear();
+        self.num_voxels.clear();
+        self.last_keyframe = None;
     }
 
     /// The number of keyframes and voxels of the unfinished submap.
@@ -135,7 +159,7 @@ impl PassthroughSubMapping {
     }
 
     fn create_submap(&mut self) -> SubMap {
-        let frames = mem::take(&mut self.frames);
+        let frames = self.frames.clone();
         let t_world_origin = frames[frames.len() / 2].t_world_imu;
         let t_origin_world = t_world_origin.inverse();
 
@@ -149,9 +173,6 @@ impl PassthroughSubMapping {
             cloud = cloud.select(&indices);
         }
 
-        self.grid.clear();
-        self.num_voxels.clear();
-        self.t_world_last_keyframe = None;
         self.num_submaps += 1;
         SubMap {
             id: self.num_submaps - 1,

@@ -7,7 +7,7 @@
 //! 2. [`GpuVoxelMap`]: the target frame as one Gaussian per voxel, in a hash table.
 //! 3. [`GpuVgicpFactor`]: the cost between a voxelmap and a frame, as a factor for
 //!    [`glim_graph::FactorGraph`]. All factors of a graph are computed in one batch.
-//! 4. [`overlap`]: how much of a frame is covered by voxelmaps.
+//! 4. [`overlap`]: how much of a frame is covered by voxelmaps. [`overlaps`]: the same at many poses.
 //!
 //! `glim_points` has the same algorithms for the CPU and explains the cost function. The differences:
 //!
@@ -25,7 +25,7 @@ mod voxelmap;
 pub use factor::GpuVgicpFactor;
 pub use memory::Gpu;
 pub use point_cloud::GpuPointCloud;
-pub use voxelmap::{GpuVoxel, GpuVoxelMap, overlap};
+pub use voxelmap::{GpuVoxel, GpuVoxelMap, overlap, overlaps};
 
 use std::sync::Arc;
 
@@ -41,6 +41,7 @@ impl Gpu {
         let cloud = Arc::new(cloud);
         let map = Arc::new(GpuVoxelMap::new(&cloud, 1.0));
         overlap(&[(&map, Pose3::identity())], &cloud);
+        overlaps(&map, &cloud, &[Pose3::identity()]);
         let mut factor = GpuVgicpFactor::unary(Pose3::identity(), 0, map, cloud);
         let mut values = Values::new();
         values.insert(0, Pose3::identity());

@@ -133,7 +133,7 @@ impl SubMap<CompactCloud> {
 }
 
 /// `stamp x y z qx qy qz qw`
-fn tum_line(stamp: f64, pose: &Pose3) -> String {
+pub fn tum_line(stamp: f64, pose: &Pose3) -> String {
     let t = &pose.translation;
     let rotation = Rotation3::from_matrix_unchecked(pose.rotation);
     let q = UnitQuaternion::from_rotation_matrix(&rotation);

@@ -18,9 +18,12 @@ fn config(test: &str, changes: &[(&str, &str, &str, &str)]) -> GlobalConfig {
         let mut config = Config::read(&path).unwrap();
         for (file, module, parameter, value) in changes {
             if name == *file {
-                match value.parse::<bool>() {
-                    Ok(value) => config.set(module, parameter, value),
-                    Err(_) => config.set(module, parameter, *value),
+                if let Ok(value) = value.parse::<bool>() {
+                    config.set(module, parameter, value);
+                } else if let Ok(value) = value.parse::<i64>() {
+                    config.set(module, parameter, value);
+                } else {
+                    config.set(module, parameter, *value);
                 }
             }
         }
@@ -137,10 +140,21 @@ fn scan(stamp: f64, num_points: u32) -> PointCloud2 {
 
 const EXECUTIONS: [Execution; 2] = [Execution::ThreadPerStage, Execution::OneThread];
 
-/// 10 s of a sensor that does not move
+/// Returns the number of frames in the map.
 fn run_standing_still(config: &GlobalConfig, execution: Execution, num_points: u32) -> usize {
     let mut pipeline = Pipeline::open(config, execution).unwrap();
-    for i in 0..1000 {
+    stand_still(&mut pipeline, 10, num_points);
+    let mapping = pipeline.finish().unwrap().mapping;
+    mapping
+        .submaps()
+        .iter()
+        .map(|submap| submap.frames.len())
+        .sum()
+}
+
+/// The data of a sensor that does not move
+fn stand_still(pipeline: &mut Pipeline, seconds: u32, num_points: u32) {
+    for i in 0..100 * seconds {
         let stamp = 100.0 + f64::from(i) * 0.01;
         // In g, to be detected
         let acceleration = Vector3::new(0.0, 0.0, 1.0);
@@ -158,12 +172,47 @@ fn run_standing_still(config: &GlobalConfig, execution: Execution, num_points: u
             );
         }
     }
-    let mapping = pipeline.finish().unwrap().mapping;
-    mapping
-        .submaps()
-        .iter()
-        .map(|submap| submap.frames.len())
-        .sum()
+}
+
+/// The corrections of a localization come with the submaps, so there have to be some. A map gets a single one of all frames.
+#[test]
+fn only_a_localization_makes_submaps_while_standing_still() {
+    for (name, preset, sub_mapping) in [
+        ("submaps", CPU_PRESET, "config_sub_mapping_passthrough.json"),
+        (
+            "submaps_default",
+            DEFAULT_MAPPING,
+            "config_sub_mapping_cpu.json",
+        ),
+    ] {
+        let mut changes = preset.to_vec();
+        for (name, value) in [
+            ("max_num_keyframes", "3"),
+            ("keyframe_update_min_points", "0"),
+            // The odometry drifts, because the scan is a circle.
+            ("max_keyframe_overlap", "0"),
+            ("keyframe_update_interval_trans", "100"),
+            ("keyframe_update_interval_rot", "100"),
+        ] {
+            changes.push((sub_mapping, "sub_mapping", name, value));
+        }
+        let config = config(name, &changes);
+        let mut pipeline = Pipeline::open(&config, Execution::OneThread).unwrap();
+        stand_still(&mut pipeline, 25, 500);
+        let mapping = pipeline.finish().unwrap().mapping;
+        assert_eq!(mapping.submaps().len(), 1, "{name}");
+        let map = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_map"));
+        mapping.save(&map).unwrap();
+
+        let mut pipeline =
+            Pipeline::open_localization(&config, &map, None, Execution::OneThread).unwrap();
+        stand_still(&mut pipeline, 25, 500);
+        let live = pipeline.live().unwrap().clone();
+        pipeline.finish().unwrap();
+        let reports = std::iter::from_fn(|| live.take_report());
+        // Every 5 s a keyframe, every 10 s a submap, and the rest
+        assert_eq!(reports.count(), 3, "{name}");
+    }
 }
 
 #[test]

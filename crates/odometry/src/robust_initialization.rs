@@ -113,35 +113,8 @@ impl RobustInitialization {
             &frame.points,
         );
         let (_, covs) = estimate_covariances(&points, &frame.neighbors);
-        let (points, covs) = (Arc::new(points), Arc::new(covs));
-
-        let mut t_odom_lidar = Pose3::identity();
-        if !self.odometry.is_empty() {
-            let mut values = Values::new();
-            values.insert(0, self.predict_pose(frame.stamp));
-            let mut graph = FactorGraph::new();
-            graph.add(GicpFactor::new(
-                0,
-                self.target.clone(),
-                points.clone(),
-                covs.clone(),
-                1.0,
-            ));
-            let mut optimizer = LevenbergMarquardt {
-                max_iterations: 10,
-                ..Default::default()
-            };
-            t_odom_lidar = *optimizer.optimize(&mut graph, values).pose3(0);
-        }
-
-        let r = &t_odom_lidar.rotation;
-        let points: Vec<_> = points
-            .iter()
-            .map(|p| t_odom_lidar.transform_from(p))
-            .collect();
-        let covs: Vec<_> = covs.iter().map(|c| r * c * r.transpose()).collect();
-        // The graph is gone, so this is the only reference and nothing is copied.
-        Arc::make_mut(&mut self.target).insert(&points, &covs);
+        let predicted = (!self.odometry.is_empty()).then(|| self.predict_pose(frame.stamp));
+        let t_odom_lidar = add_scan(&mut self.target, predicted, points, covs);
         self.odometry.push((frame.stamp, t_odom_lidar));
     }
 
@@ -309,6 +282,45 @@ impl RobustInitialization {
     }
 }
 
+/// Finds the pose of a scan by registration against `target`, all previous scans, and adds it to them.
+/// `predicted` is where to start from, `None` for the first scan. Its pose is the identity.
+pub(crate) fn add_scan(
+    target: &mut Arc<IVox>,
+    predicted: Option<Pose3>,
+    points: Vec<Vector3<f64>>,
+    covs: Vec<Matrix3<f64>>,
+) -> Pose3 {
+    let (points, covs) = (Arc::new(points), Arc::new(covs));
+    let mut t_target_scan = Pose3::identity();
+    if let Some(predicted) = predicted {
+        let mut values = Values::new();
+        values.insert(0, predicted);
+        let mut graph = FactorGraph::new();
+        graph.add(GicpFactor::new(
+            0,
+            target.clone(),
+            points.clone(),
+            covs.clone(),
+            1.0,
+        ));
+        let mut optimizer = LevenbergMarquardt {
+            max_iterations: 10,
+            ..Default::default()
+        };
+        t_target_scan = *optimizer.optimize(&mut graph, values).pose3(0);
+    }
+
+    let r = &t_target_scan.rotation;
+    let points: Vec<_> = points
+        .iter()
+        .map(|p| t_target_scan.transform_from(p))
+        .collect();
+    let covs: Vec<_> = covs.iter().map(|c| r * c * r.transpose()).collect();
+    // The graph is gone, so this is the only reference and nothing is copied.
+    Arc::make_mut(target).insert(&points, &covs);
+    t_target_scan
+}
+
 struct Interval {
     pose0: Pose3,
     pose1: Pose3,
@@ -316,7 +328,7 @@ struct Interval {
     imu: Integration,
 }
 
-fn no_bias() -> ImuBias {
+pub(crate) fn no_bias() -> ImuBias {
     ImuBias::new(Vector3::zeros(), Vector3::zeros())
 }
 
@@ -330,7 +342,7 @@ fn optimize(graph: &mut FactorGraph, initial: Values) -> Values {
 /// The shortest rotation from the unit vector `a` to `b`. Eigen: `Quaternion::FromTwoVectors`.
 ///
 /// Half of the rotation goes from `a` to `a + b`, so `w = cos(θ/2) = |a + b| / 2`.
-fn rotation_between(a: &Vector3<f64>, b: &Vector3<f64>) -> Matrix3<f64> {
+pub(crate) fn rotation_between(a: &Vector3<f64>, b: &Vector3<f64>) -> Matrix3<f64> {
     let s = (2.0 * (1.0 + a.dot(b))).sqrt();
     let quaternion = Quaternion::from_parts(s / 2.0, a.cross(b) / s);
     UnitQuaternion::new_unchecked(quaternion)

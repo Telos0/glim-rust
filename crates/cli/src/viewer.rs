@@ -1,4 +1,4 @@
-//! Draws the map while it is being made, with Rerun (<https://rerun.io>).
+//! Draws the map while it is being made, or while the robot drives in it, with Rerun (<https://rerun.io>).
 //!
 //! ```text
 //! map                        fixed
@@ -24,6 +24,8 @@ pub struct Viewer {
     num_submaps: usize,
     trajectory: Vec<[f32; 3]>,
     num_scans: usize,
+    /// Of a localization
+    t_map_odom: Option<Pose3>,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -48,19 +50,28 @@ impl Viewer {
             num_submaps: 0,
             trajectory: Vec::new(),
             num_scans: 0,
+            t_map_odom: None,
         })
     }
 
-    /// Draws what is new since the last call.
-    pub fn update(&mut self, live: &Live) -> Result<()> {
-        while let Some(pose) = live.take_pose() {
-            self.draw_pose(&pose).map_err(text)?;
+    /// Draws what is new since the last call. The caller has taken the poses from `live`.
+    ///
+    /// Until a localization has found the robot, it is drawn as if it had started at the origin of the map.
+    pub fn update(&mut self, live: &Live, poses: &[ScanPose]) -> Result<()> {
+        for pose in poses {
+            self.draw_pose(pose).map_err(text)?;
         }
         if let Some(scan) = live.take_scan() {
             self.draw_scan(&scan).map_err(text)?;
         }
         if let Some(map) = live.take_map() {
             self.draw_map(&map).map_err(text)?;
+        }
+        let t_map_odom = live.t_map_odom();
+        if let Some(t_map_odom) = t_map_odom.filter(|_| t_map_odom != self.t_map_odom) {
+            let log = self.rec.log("map/odom", &transform(&t_map_odom));
+            log.map_err(text)?;
+            self.t_map_odom = Some(t_map_odom);
         }
         Ok(())
     }

@@ -44,5 +44,5 @@ pub use random::{Rng, shuffle, sort};
 pub use sampling::{
     find_inlier_points, merge_sampling, random_sampling, randomgrid_sampling, voxelgrid_groups,
 };
-pub use vgicp::{Linearization, VgicpFactor, overlap};
+pub use vgicp::{Linearization, VgicpFactor, overlap, overlap_union};
 pub use voxelmap::{GaussianVoxel, GaussianVoxelMap};

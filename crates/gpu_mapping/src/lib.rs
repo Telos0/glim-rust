@@ -39,8 +39,12 @@ impl CloudMatching for GpuCloudMatching {
         GpuVoxelMap::new(cloud, resolution)
     }
 
-    fn overlap(&self, target: &GpuVoxelMap, source: &GpuPointCloud, pose: &Pose3) -> f64 {
-        glim_gpu::overlap(&[(target, *pose)], source)
+    fn overlaps(&self, target: &GpuVoxelMap, source: &GpuPointCloud, poses: &[Pose3]) -> Vec<f64> {
+        glim_gpu::overlaps(target, source, poses)
+    }
+
+    fn overlap_union(&self, targets: &[(&GpuVoxelMap, Pose3)], source: &GpuPointCloud) -> f64 {
+        glim_gpu::overlap(targets, source)
     }
 
     fn factor(
@@ -52,6 +56,22 @@ impl CloudMatching for GpuCloudMatching {
         let (target, source) = (target.clone(), source.clone());
         Box::new(GpuVgicpFactor::binary(
             target_key, source_key, target, source,
+        ))
+    }
+
+    fn factor_to_fixed(
+        &self,
+        t_world_target: &Pose3,
+        source_key: Key,
+        target: &Arc<GpuVoxelMap>,
+        source: &Arc<GpuPointCloud>,
+    ) -> Box<dyn Factor> {
+        let (target, source) = (target.clone(), source.clone());
+        Box::new(GpuVgicpFactor::unary(
+            *t_world_target,
+            source_key,
+            target,
+            source,
         ))
     }
 }

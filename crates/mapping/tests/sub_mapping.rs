@@ -485,10 +485,13 @@ fn scans_without_points() {
         fn voxelmap(&self, _: &(), _: f64) {
             unreachable!();
         }
-        fn overlap(&self, _: &(), _: &(), _: &Pose3) -> f64 {
+        fn overlap_union(&self, _: &[(&(), Pose3)], _: &()) -> f64 {
             unreachable!();
         }
         fn factor(&self, _: [Key; 2], _: &Arc<()>, _: &Arc<()>) -> Box<dyn Factor> {
+            unreachable!();
+        }
+        fn factor_to_fixed(&self, _: &Pose3, _: Key, _: &Arc<()>, _: &Arc<()>) -> Box<dyn Factor> {
             unreachable!();
         }
     }

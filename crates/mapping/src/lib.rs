@@ -10,7 +10,7 @@
 //!    - [`PoseGraphMapping`], that of the CPU preset, only does this once for each loop, and then trusts the
 //!      relative pose that it got.
 //! 3. [`GlobalMapping::save`] and [`PoseGraphMapping::save`] write the map as text and simple binary files.
-//!    [`GlobalMapping::load`] reads it again, to go on.
+//!    [`GlobalMapping::load`] reads it again, to go on. [`read_submaps`] only reads the finished map.
 //!
 //! A [`CloudMatching`] says where the two defaults compare points, on the CPU or on a GPU.
 //!
@@ -27,12 +27,13 @@ mod sub_map;
 mod sub_mapping;
 mod sub_mapping_passthrough;
 
+pub use dump::tum_line;
 pub use global_mapping::{BetweenRegistration, GlobalMapping, GlobalMappingParams};
 pub use global_mapping_pose_graph::{
     LoopCandidate, LoopEvaluation, PoseGraphMapping, PoseGraphMappingParams, Registration,
 };
 pub use map_factor::{Information, MapFactor};
-pub use map_file::read_points;
+pub use map_file::{SavedSubMap, read_points, read_submaps};
 pub use matching::{CloudMatching, CpuCloudMatching};
 pub use sub_map::{CompactCloud, PointCloud, SubMap};
 pub use sub_mapping::{
